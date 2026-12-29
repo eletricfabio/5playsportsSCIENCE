@@ -33,9 +33,9 @@ PRESETS_MEDIDAS_CAMPO: Dict[str, Optional[Tuple[float, float]]] = {
 
 # Limite padrão de duração dos clipes (Veo Cam / vídeos curtos)
 MAX_DURACAO_VIDEO_SEG: float = 26.0
-# Trava fisiológica máxima em 38.0 km/h (≈ 10.556 m/s) contra ruídos/trepidação
-TRAVA_VELOCIDADE_MAX_KMH: float = 38.0
-VELOCIDADE_MAX_FISIOLOGICA_MS: float = TRAVA_VELOCIDADE_MAX_KMH / 3.6
+# Limiar físico para rejeitar saltos espúrios de homografia/tracking (> 12.0 m/s = 43.2 km/h)
+LIMIAR_SALTO_MAX_MS: float = 12.0
+LIMIAR_SALTO_MAX_KMH: float = LIMIAR_SALTO_MAX_MS * 3.6
 
 
 def _normalizar_nome_preset(preset_medida: str) -> str:
@@ -329,11 +329,58 @@ class _CompensadorPanoramicoOpticalFlow:
         return self.c_t_para_ref
 
 
+def _filtrar_saltos_impossiveis_df(
+    df: pd.DataFrame,
+    tracker_id: Optional[int] = None,
+    limiar_ms: float = LIMIAR_SALTO_MAX_MS,
+) -> pd.DataFrame:
+    """Descarta observações com salto fisicamente impossível (|Δpos|/dt > limiar_ms)."""
+    if len(df) < 2:
+        return df
+
+    ts = df["timestamp_seg"].to_numpy(dtype=np.float64)
+    xs = df["x_raw"].to_numpy(dtype=np.float64)
+    ys = df["y_raw"].to_numpy(dtype=np.float64)
+
+    indices_validos: List[int] = [0]
+    descartados = 0
+    max_vel_descartada_ms = 0.0
+
+    prev_idx = 0
+    for i in range(1, len(df)):
+        dt = ts[i] - ts[prev_idx]
+        if dt <= 1e-4:
+            descartados += 1
+            continue
+        dist = float(np.hypot(xs[i] - xs[prev_idx], ys[i] - ys[prev_idx]))
+        vel_ms = dist / dt
+        if not np.isfinite(vel_ms) or vel_ms > limiar_ms:
+            descartados += 1
+            if np.isfinite(vel_ms) and vel_ms > max_vel_descartada_ms:
+                max_vel_descartada_ms = vel_ms
+            continue
+        indices_validos.append(i)
+        prev_idx = i
+
+    if descartados > 0:
+        logger.warning(
+            "[OUTLIER] tracker_id=%s descartados=%d/%d max_salto=%.1f km/h (limiar=%.1f km/h)",
+            tracker_id if tracker_id is not None else "?",
+            descartados,
+            len(df),
+            max_vel_descartada_ms * 3.6,
+            limiar_ms * 3.6,
+        )
+
+    return df.iloc[indices_validos].reset_index(drop=True)
+
+
 def _suavizar_serie_e_velocidades(
     observacoes: List[Tuple[float, float, float, Tuple[float, float, float, float]]],
     fps: float,
+    tracker_id: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Suaviza trajetória em metros e calcula velocidades instantâneas (m/s e km/h) via Pandas."""
+    """Rejeita saltos impossíveis, suaviza (X, Y) em metros com dt real e deriva velocidade sem clamp 38.0."""
     if not observacoes:
         return {
             "serie_temporal": [],
@@ -353,41 +400,68 @@ def _suavizar_serie_e_velocidades(
     # Remove eventuais timestamps duplicados mantendo a primeira ocorrência
     df = df.drop_duplicates(subset=["timestamp_seg"], keep="first").reset_index(drop=True)
 
-    # Janela adaptativa ~0.25s para posição e ~0.35s para velocidade instantânea
-    janela_pos = max(3, int(round(fps * 0.25)))
-    if janela_pos % 2 == 0:
-        janela_pos += 1
-    janela_vel = max(3, int(round(fps * 0.35)))
-    if janela_vel % 2 == 0:
-        janela_vel += 1
+    # Rejeita saltos espúrios de homografia/tracking (> 12.0 m/s = 43.2 km/h) antes de suavizar
+    df = _filtrar_saltos_impossiveis_df(df, tracker_id=tracker_id, limiar_ms=LIMIAR_SALTO_MAX_MS)
+    if len(df) == 0:
+        return {
+            "serie_temporal": [],
+            "velocidades_ms": [],
+            "velocidades_kmh": [],
+        }
 
-    # Dupla passagem leve de média móvel centrada para eliminar trepidação panorâmica residual
-    x_pass1 = df["x_raw"].rolling(window=janela_pos, center=True, min_periods=1).mean()
-    y_pass1 = df["y_raw"].rolling(window=janela_pos, center=True, min_periods=1).mean()
-    janela_refino = max(3, (janela_pos // 2) | 1)
-    df["x_metros"] = x_pass1.rolling(window=janela_refino, center=True, min_periods=1).mean()
-    df["y_metros"] = y_pass1.rolling(window=janela_refino, center=True, min_periods=1).mean()
+    # Calcula dt real entre frames (respeitando FRAME_STRIDE e eventuais lacunas de detecção)
+    dt_raw = np.diff(df["timestamp_seg"].to_numpy(dtype=np.float64))
+    dt_validos = dt_raw[dt_raw > 1e-4]
+    dt_mediano = float(np.median(dt_validos)) if len(dt_validos) > 0 else (1.0 / max(fps, 1.0))
+    fps_real = float(np.clip(1.0 / max(dt_mediano, 1e-3), 1.0, 120.0))
 
-    dt = df["timestamp_seg"].diff().fillna(0.0)
-    dx = df["x_metros"].diff().fillna(0.0)
-    dy = df["y_metros"].diff().fillna(0.0)
-    dist = np.hypot(dx.to_numpy(dtype=np.float64), dy.to_numpy(dtype=np.float64))
+    # Suavização espacial/temporal curta: EMA leve + média móvel centrada (~0.25s)
+    ema_span = max(2, min(5, int(round(fps_real * 0.25))))
+    janela_pos = max(3, int(round(fps_real * 0.30)) | 1)
+    janela_vel = max(3, int(round(fps_real * 0.35)) | 1)
+
+    x_ema = df["x_raw"].ewm(span=ema_span, adjust=False).mean()
+    y_ema = df["y_raw"].ewm(span=ema_span, adjust=False).mean()
+    df["x_metros"] = x_ema.rolling(window=janela_pos, center=True, min_periods=1).mean()
+    df["y_metros"] = y_ema.rolling(window=janela_pos, center=True, min_periods=1).mean()
+
+    t_arr = df["timestamp_seg"].to_numpy(dtype=np.float64)
+    x_arr = df["x_metros"].to_numpy(dtype=np.float64)
+    y_arr = df["y_metros"].to_numpy(dtype=np.float64)
 
     vel_bruta_ms = np.zeros(len(df), dtype=np.float64)
-    dt_arr = dt.to_numpy(dtype=np.float64)
-    valido_dt = dt_arr > 1e-4
-    vel_bruta_ms[valido_dt] = dist[valido_dt] / dt_arr[valido_dt]
-    vel_bruta_ms = np.clip(vel_bruta_ms, 0.0, VELOCIDADE_MAX_FISIOLOGICA_MS)
+    if len(df) >= 2:
+        dt_arr = np.diff(t_arr)
+        dist_arr = np.hypot(np.diff(x_arr), np.diff(y_arr))
+        vel_passos = np.full(len(dt_arr), np.nan, dtype=np.float64)
+        valido_dt = dt_arr > 1e-4
+        vel_passos[valido_dt] = dist_arr[valido_dt] / dt_arr[valido_dt]
+
+        # Se ainda restar passo acima do limite físico após suavização, descarta (NaN) e registra log
+        outliers_pos = np.isfinite(vel_passos) & (vel_passos > LIMIAR_SALTO_MAX_MS)
+        if np.any(outliers_pos):
+            logger.warning(
+                "[OUTLIER_VEL] tracker_id=%s passos_pos_suave=%d max=%.1f km/h descartados (limiar=%.1f km/h)",
+                tracker_id if tracker_id is not None else "?",
+                int(np.sum(outliers_pos)),
+                float(np.max(vel_passos[outliers_pos])) * 3.6,
+                LIMIAR_SALTO_MAX_KMH,
+            )
+            vel_passos[outliers_pos] = np.nan
+
+        vel_serie = pd.Series(np.concatenate([[vel_passos[0]], vel_passos]), dtype=np.float64)
+        vel_serie = vel_serie.interpolate(method="linear", limit_direction="both").fillna(0.0)
+        vel_bruta_ms = np.maximum(0.0, vel_serie.to_numpy(dtype=np.float64))
 
     vel_suave_ms = (
-        pd.Series(vel_bruta_ms)
+        pd.Series(vel_bruta_ms, dtype=np.float64)
         .rolling(window=janela_vel, center=True, min_periods=1)
         .mean()
         .fillna(0.0)
         .to_numpy(dtype=np.float64)
     )
-    vel_suave_ms = np.clip(vel_suave_ms, 0.0, VELOCIDADE_MAX_FISIOLOGICA_MS)
-    vel_suave_kmh = np.clip(vel_suave_ms * 3.6, 0.0, TRAVA_VELOCIDADE_MAX_KMH)
+    vel_suave_ms = np.maximum(0.0, vel_suave_ms)
+    vel_suave_kmh = vel_suave_ms * 3.6
 
     serie_temporal: List[Tuple[float, float, float, Tuple[float, float, float, float]]] = []
     for row in df.itertuples(index=False):
@@ -400,7 +474,7 @@ def _suavizar_serie_e_velocidades(
         )
         serie_temporal.append(
             (
-                round(float(row.timestamp_seg), 3),
+                round(float(row.timestamp_seg), 4),
                 round(float(row.x_metros), 3),
                 round(float(row.y_metros), 3),
                 bbox_arred,
@@ -885,7 +959,9 @@ def rastrear_atletas(
         # Descarta ruídos isolados de 1 frame sem trajetória temporal
         if len(obs) < 2:
             continue
-        dados_suavizados = _suavizar_serie_e_velocidades(obs, fps=fps_efetivo)
+        dados_suavizados = _suavizar_serie_e_velocidades(obs, fps=fps_efetivo, tracker_id=tid)
+        if len(dados_suavizados["serie_temporal"]) < 2:
+            continue
         resultado_final[tid] = {
             "tracker_id": tid,
             **dados_suavizados,

@@ -9,11 +9,14 @@ para exportação em `.csv`.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 import pandas as pd
+
+logger = logging.getLogger("5playsports.kinematics_engine")
 
 try:
     from scipy.signal import savgol_filter as _scipy_savgol_filter
@@ -39,7 +42,9 @@ COLUNAS_CSV: List[str] = [
 
 # Limiares fisiológicos e parâmetros cinemáticos padrão (futebol)
 MIN_APARICAO_SEG: float = 3.0
-TRAVA_VELOCIDADE_MAX_KMH: float = 38.0
+# Rejeita saltos fisicamente impossíveis (> 12.0 m/s = 43.2 km/h) em vez de aplicar clamp silencioso em 38.0
+LIMIAR_SALTO_MAX_MS: float = 12.0
+LIMIAR_SALTO_MAX_KMH: float = LIMIAR_SALTO_MAX_MS * 3.6
 LIMIAR_HSR_KMH: float = 19.8
 LIMIAR_SPRINT_KMH: float = 25.2
 MIN_DURACAO_SPRINT_SEG: float = 0.8
@@ -47,6 +52,8 @@ LIMIAR_ACC_MS2: float = 3.0
 LIMIAR_DEC_MS2: float = -3.0
 MIN_DURACAO_PICO_ACC_SEG: float = 0.15
 FATOR_ESCALA_PLAYER_LOAD: float = 0.15
+FATOR_CARGA_LOCOMOTORA_DIST: float = 0.02
+FATOR_CARGA_LOCOMOTORA_HSR: float = 0.03
 
 
 def _extrair_serie_arrays(
@@ -90,8 +97,53 @@ def _extrair_serie_arrays(
     return t_arr[idx_unicos], x_arr[idx_unicos], y_arr[idx_unicos]
 
 
+def _filtrar_saltos_impossiveis(
+    timestamps: np.ndarray,
+    x_raw: np.ndarray,
+    y_raw: np.ndarray,
+    tracker_id: int,
+    limiar_ms: float = LIMIAR_SALTO_MAX_MS,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Descarta pontos com salto |Δpos|/dt > limiar_ms em vez de saturar a velocidade."""
+    if len(timestamps) < 2:
+        return timestamps, x_raw, y_raw
+
+    indices_validos: List[int] = [0]
+    descartados = 0
+    max_vel_ms = 0.0
+    prev_idx = 0
+
+    for i in range(1, len(timestamps)):
+        dt = float(timestamps[i] - timestamps[prev_idx])
+        if dt <= 1e-4:
+            descartados += 1
+            continue
+        dist = float(np.hypot(x_raw[i] - x_raw[prev_idx], y_raw[i] - y_raw[prev_idx]))
+        vel_ms = dist / dt
+        if not np.isfinite(vel_ms) or vel_ms > limiar_ms:
+            descartados += 1
+            if np.isfinite(vel_ms) and vel_ms > max_vel_ms:
+                max_vel_ms = vel_ms
+            continue
+        indices_validos.append(i)
+        prev_idx = i
+
+    if descartados > 0:
+        logger.warning(
+            "[OUTLIER] tracker_id=%s descartados=%d/%d max_salto=%.1f km/h (limiar=%.1f km/h)",
+            tracker_id,
+            descartados,
+            len(timestamps),
+            max_vel_ms * 3.6,
+            limiar_ms * 3.6,
+        )
+
+    idx = np.asarray(indices_validos, dtype=int)
+    return timestamps[idx], x_raw[idx], y_raw[idx]
+
+
 def _estimar_fps(timestamps: np.ndarray) -> float:
-    """Estima a taxa de quadros efetiva a partir dos timestamps da série."""
+    """Estima a taxa de quadros efetiva a partir do dt real (respeita FRAME_STRIDE)."""
     if len(timestamps) < 2:
         return 30.0
     dts = np.diff(timestamps)
@@ -99,7 +151,7 @@ def _estimar_fps(timestamps: np.ndarray) -> float:
     if len(dts_validos) == 0:
         return 30.0
     fps = 1.0 / float(np.median(dts_validos))
-    return float(np.clip(fps, 5.0, 120.0))
+    return float(np.clip(fps, 1.0, 120.0))
 
 
 def _suavizar_sinal_1d(valores: np.ndarray, janela: int, polyorder: int = 2) -> np.ndarray:
@@ -177,6 +229,15 @@ def calcular_metricas_atleta(
     serie_temporal = dados_atleta.get("serie_temporal", [])
     timestamps, x_raw, y_raw = _extrair_serie_arrays(serie_temporal)
 
+    # Rejeita saltos fisicamente impossíveis (> 12.0 m/s = 43.2 km/h) antes de suavizar/derivar
+    timestamps, x_raw, y_raw = _filtrar_saltos_impossiveis(
+        timestamps=timestamps,
+        x_raw=x_raw,
+        y_raw=y_raw,
+        tracker_id=int(tracker_id),
+        limiar_ms=LIMIAR_SALTO_MAX_MS,
+    )
+
     if len(timestamps) < 2:
         return None
 
@@ -186,61 +247,79 @@ def calcular_metricas_atleta(
 
     fps = _estimar_fps(timestamps)
 
-    # 1. Suavização leve da trajetória (x_metros, y_metros) antes das derivadas
-    janela_pos = max(5, int(round(fps * 0.30)) | 1)
-    x_suave = _suavizar_sinal_1d(x_raw, janela=janela_pos, polyorder=2)
-    y_suave = _suavizar_sinal_1d(y_raw, janela=janela_pos, polyorder=2)
+    # 1. Suavização espacial/temporal curta (EMA + Savitzky-Golay/média móvel centrada)
+    ema_span = max(2, min(5, int(round(fps * 0.25))))
+    x_ema = pd.Series(x_raw, dtype=np.float64).ewm(span=ema_span, adjust=False).mean().to_numpy(dtype=np.float64)
+    y_ema = pd.Series(y_raw, dtype=np.float64).ewm(span=ema_span, adjust=False).mean().to_numpy(dtype=np.float64)
 
-    # Distâncias euclidianas passo a passo sobre a trajetória suavizada
+    janela_pos = max(3, int(round(fps * 0.30)) | 1)
+    x_suave = _suavizar_sinal_1d(x_ema, janela=janela_pos, polyorder=2)
+    y_suave = _suavizar_sinal_1d(y_ema, janela=janela_pos, polyorder=2)
+
+    # Distâncias euclidianas passo a passo sobre a trajetória suavizada com dt real
     dt = np.diff(timestamps)
     dx = np.diff(x_suave)
     dy = np.diff(y_suave)
     dist_passos = np.hypot(dx, dy)
 
-    # Velocidade instantânea derivada da trajetória suavizada (m/s -> km/h)
-    vel_passos_ms = np.zeros_like(dist_passos, dtype=np.float64)
+    vel_passos_ms = np.full_like(dist_passos, np.nan, dtype=np.float64)
     dt_valido = dt > 1e-4
     vel_passos_ms[dt_valido] = dist_passos[dt_valido] / dt[dt_valido]
 
-    # Trava fisiológica máxima (38.0 km/h ≈ 10.556 m/s) para evitar saltos de ID
-    vel_max_ms = TRAVA_VELOCIDADE_MAX_KMH / 3.6
-    vel_passos_ms = np.clip(vel_passos_ms, 0.0, vel_max_ms)
+    # Descarta qualquer passo residual acima de 12.0 m/s (sem clamp silencioso em 38.0)
+    outliers_pos = np.isfinite(vel_passos_ms) & (vel_passos_ms > LIMIAR_SALTO_MAX_MS)
+    dist_passos_validos = dist_passos.copy()
+    if np.any(outliers_pos):
+        logger.warning(
+            "[OUTLIER_VEL] tracker_id=%s passos_pos_suave=%d max=%.1f km/h descartados (limiar=%.1f km/h)",
+            int(tracker_id),
+            int(np.sum(outliers_pos)),
+            float(np.max(vel_passos_ms[outliers_pos])) * 3.6,
+            LIMIAR_SALTO_MAX_KMH,
+        )
+        vel_passos_ms[outliers_pos] = np.nan
+        dist_passos_validos[outliers_pos] = 0.0
+    dist_passos_validos[~dt_valido] = 0.0
 
-    # Reconstrói vetor de velocidade alinhado aos N timestamps
-    vel_ms_bruta = np.concatenate([[vel_passos_ms[0]], vel_passos_ms])
-    janela_vel = max(5, int(round(fps * 0.30)) | 1)
-    vel_ms_suave = np.clip(
-        _suavizar_sinal_1d(vel_ms_bruta, janela=janela_vel, polyorder=2),
-        0.0,
-        vel_max_ms,
-    )
+    vel_serie = pd.Series(np.concatenate([[vel_passos_ms[0]], vel_passos_ms]), dtype=np.float64)
+    vel_ms_bruta = vel_serie.interpolate(method="linear", limit_direction="both").fillna(0.0).to_numpy(dtype=np.float64)
+    vel_ms_bruta = np.maximum(0.0, vel_ms_bruta)
+
+    janela_vel = max(3, int(round(fps * 0.30)) | 1)
+    vel_ms_suave = np.maximum(0.0, _suavizar_sinal_1d(vel_ms_bruta, janela=janela_vel, polyorder=2))
     vel_kmh_suave = vel_ms_suave * 3.6
 
-    # Derivada da velocidade suavizada -> aceleração instantânea (m/s²)
+    # Componentes de velocidade e aceleração 2D para métricas inerciais e Player Load
+    vx_raw = np.gradient(x_suave, timestamps)
+    vy_raw = np.gradient(y_suave, timestamps)
+    vx_suave = _suavizar_sinal_1d(vx_raw, janela=janela_vel, polyorder=2)
+    vy_suave = _suavizar_sinal_1d(vy_raw, janela=janela_vel, polyorder=2)
+
+    janela_acc = max(3, int(round(fps * 0.25)) | 1)
+    ax_suave = np.clip(_suavizar_sinal_1d(np.gradient(vx_suave, timestamps), janela=janela_acc, polyorder=2), -8.0, 8.0)
+    ay_suave = np.clip(_suavizar_sinal_1d(np.gradient(vy_suave, timestamps), janela=janela_acc, polyorder=2), -8.0, 8.0)
+
+    # Derivada da velocidade escalar suavizada -> aceleração/desaceleração linear (m/s²)
     acc_ms2_bruta = np.gradient(vel_ms_suave, timestamps)
-    janela_acc = max(5, int(round(fps * 0.25)) | 1)
-    acc_ms2_suave = _suavizar_sinal_1d(acc_ms2_bruta, janela=janela_acc, polyorder=2)
-    # Limita aceleração extrema espúria a ±8.0 m/s² para estabilidade do Player Load
-    acc_ms2_suave = np.clip(acc_ms2_suave, -8.0, 8.0)
+    acc_ms2_suave = np.clip(_suavizar_sinal_1d(acc_ms2_bruta, janela=janela_acc, polyorder=2), -8.0, 8.0)
 
     # 2. Cálculo das 13 colunas exatas
     duracao_ref_seg = float(duracao_clipe_seg) if duracao_clipe_seg and duracao_clipe_seg > 0 else duracao_aparicao_seg
     duracao_min = round(duracao_ref_seg / 60.0, 2)
 
-    # Garante consistência caso algum passo exceda fisicamente o limite de 38 km/h
-    dist_passos_filtrada = np.minimum(dist_passos, vel_max_ms * dt)
-    total_dist_m = float(np.sum(dist_passos_filtrada))
-
+    total_dist_m = float(np.sum(dist_passos_validos))
     metros_min = (total_dist_m / duracao_ref_seg) * 60.0 if duracao_ref_seg > 0 else 0.0
-    max_speed_kmh = min(float(np.max(vel_kmh_suave)), TRAVA_VELOCIDADE_MAX_KMH)
+    max_speed_kmh = float(np.max(vel_kmh_suave))
 
-    # HSR_Dist_m: distância percorrida com velocidade >= 19.8 km/h
+    # HSR_Dist_m: distância percorrida com velocidade >= 19.8 km/h (usando mesmos passos válidos)
     vel_kmh_passos = 0.5 * (vel_kmh_suave[:-1] + vel_kmh_suave[1:])
     mascara_hsr_passos = vel_kmh_passos >= LIMIAR_HSR_KMH
-    hsr_dist_m = float(np.sum(dist_passos_filtrada[mascara_hsr_passos]))
+    hsr_dist_m = float(np.sum(dist_passos_validos[mascara_hsr_passos]))
 
-    # Alta_Int_Pct: (HSR_Dist_m / Total_Dist_m) * 100
-    alta_int_pct = (hsr_dist_m / total_dist_m) * 100.0 if total_dist_m > 0 else 0.0
+    # Alta_Int_Pct: (HSR_Dist_m / Total_Dist_m) * 100 garantido consistente com HSR_Dist_m
+    alta_int_pct = float(np.clip((hsr_dist_m / total_dist_m) * 100.0, 0.0, 100.0)) if total_dist_m > 0 else 0.0
+    if round(hsr_dist_m, 1) > 0.0 and round(alta_int_pct, 1) == 0.0:
+        alta_int_pct = 0.1
 
     # Sprint_Count: entradas contínuas (>= 0.8s) com velocidade >= 25.2 km/h
     sprint_count = _contar_eventos_continuos(
@@ -261,9 +340,11 @@ def calcular_metricas_atleta(
         duracao_minima_seg=MIN_DURACAO_PICO_ACC_SEG,
     )
 
-    # Player_Load_AU: soma acumulada das variações de aceleração * fator de escala
-    delta_acc = np.abs(np.diff(acc_ms2_suave))
-    player_load_au = float(np.sum(delta_acc)) * FATOR_ESCALA_PLAYER_LOAD
+    # Player_Load_AU: carga inercial (variação vetorial de aceleração 2D) + carga locomotora (distância/HSR)
+    jerk_2d = np.hypot(np.diff(ax_suave), np.diff(ay_suave)) if len(timestamps) >= 2 else np.empty(0, dtype=np.float64)
+    pl_inercial = float(np.sum(jerk_2d)) * FATOR_ESCALA_PLAYER_LOAD
+    pl_locomotor = (total_dist_m * FATOR_CARGA_LOCOMOTORA_DIST) + (hsr_dist_m * FATOR_CARGA_LOCOMOTORA_HSR)
+    player_load_au = pl_inercial + pl_locomotor
 
     nome_limpo = (nome_customizado or "").strip()
     nome_atleta = nome_limpo if nome_limpo else f"Atleta #{str(int(tracker_id)).zfill(2)}"
