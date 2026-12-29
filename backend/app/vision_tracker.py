@@ -100,6 +100,23 @@ def _pontos_fallback_canonicos(frame_size: Tuple[int, int] = (1920, 1080)) -> np
     )
 
 
+def _segmentos_se_cruzam(
+    a: np.ndarray,
+    b: np.ndarray,
+    c: np.ndarray,
+    d: np.ndarray,
+) -> bool:
+    """Verifica se os segmentos ab e cd se cruzam estritamente (arestas cruzadas)."""
+    def _orient(p: np.ndarray, q: np.ndarray, r: np.ndarray) -> float:
+        return float((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]))
+
+    o1 = _orient(a, b, c)
+    o2 = _orient(a, b, d)
+    o3 = _orient(c, d, a)
+    o4 = _orient(c, d, b)
+    return (o1 * o2 < 0.0) and (o3 * o4 < 0.0)
+
+
 def _ordenar_quatro_pontos_horario(pts: np.ndarray) -> np.ndarray:
     """Ordena 4 pontos em [sup-esq, sup-dir, inf-dir, inf-esq] caso estejam fora de ordem."""
     soma = pts.sum(axis=1)
@@ -122,11 +139,132 @@ def _quadrilatero_valido(pts: np.ndarray, area_minima_px2: float = 100.0) -> boo
     return area >= area_minima_px2
 
 
+def validar_geometria_homografia(
+    src_pts: np.ndarray,
+    dst_pts: np.ndarray,
+    frame_size: Tuple[int, int] = (1920, 1080),
+    area_minima_px2: float = 100.0,
+) -> Dict[str, Any]:
+    """Valida geometria de calibração de 4 pontos (área, colinearidade, cruzamento, proporção e reprojeção)."""
+    largura_px = max(float(frame_size[0]), 1.0)
+    altura_px = max(float(frame_size[1]), 1.0)
+    area_frame = largura_px * altura_px
+
+    motivos_criticos: List[str] = []
+    avisos: List[str] = []
+    erro_reproj_max_m = float("inf")
+    area_px = 0.0
+    proporcao_px = 0.0
+    proporcao_real = 0.0
+
+    if src_pts.shape != (4, 2) or not np.isfinite(src_pts).all():
+        motivos_criticos.append("pontos_nao_finitos_ou_formato_invalido")
+        return {
+            "valido": False,
+            "suspeito": True,
+            "motivos": motivos_criticos,
+            "area_px2": 0.0,
+            "area_frac_frame": 0.0,
+            "erro_reprojecao_max_m": erro_reproj_max_m,
+            "proporcao_px": 0.0,
+            "proporcao_real": 0.0,
+        }
+
+    # 1. Arestas cruzadas / ordem não convexa
+    arestas_cruzadas = _segmentos_se_cruzam(src_pts[0], src_pts[1], src_pts[2], src_pts[3]) or _segmentos_se_cruzam(
+        src_pts[1], src_pts[2], src_pts[3], src_pts[0]
+    )
+    if arestas_cruzadas:
+        motivos_criticos.append("arestas_cruzadas")
+
+    hull = cv2.convexHull(src_pts)
+    area_original = float(cv2.contourArea(src_pts))
+    area_hull = float(cv2.contourArea(hull))
+    area_px = area_original
+
+    if len(hull) < 4:
+        motivos_criticos.append("pontos_colineares_ou_concavos")
+    elif area_hull > 1e-6 and area_original < 0.90 * area_hull:
+        motivos_criticos.append("quadrilatero_nao_convexo_ou_cruzado")
+
+    # 2. Área mínima absoluta e relativa ao frame
+    area_frac = area_hull / area_frame
+    if area_hull < max(area_minima_px2, 0.01 * area_frame):
+        motivos_criticos.append(f"area_muito_pequena({area_frac * 100.0:.2f}%_frame)")
+    elif area_frac < 0.05:
+        avisos.append(f"area_reduzida({area_frac * 100.0:.2f}%_frame)")
+
+    # 3. Colinearidade de tripletos consecutivos (ângulo degenerado)
+    for i in range(4):
+        p0 = src_pts[i]
+        p1 = src_pts[(i + 1) % 4]
+        p2 = src_pts[(i + 2) % 4]
+        v1 = p1 - p0
+        v2 = p2 - p1
+        n1 = float(np.hypot(v1[0], v1[1]))
+        n2 = float(np.hypot(v2[0], v2[1]))
+        if n1 < 5.0 or n2 < 5.0:
+            motivos_criticos.append("aresta_degenerada")
+            break
+        seno = abs(float(v1[0] * v2[1] - v1[1] * v2[0])) / (n1 * n2)
+        if seno < 0.08:  # ~4.6 graus
+            motivos_criticos.append("pontos_quase_colineares")
+            break
+
+    # 4. Proporção geométrica básica (imagem vs medidas reais)
+    largura_sup = float(np.hypot(*(src_pts[1] - src_pts[0])))
+    largura_inf = float(np.hypot(*(src_pts[2] - src_pts[3])))
+    altura_esq = float(np.hypot(*(src_pts[3] - src_pts[0])))
+    altura_dir = float(np.hypot(*(src_pts[2] - src_pts[1])))
+    largura_media_px = 0.5 * (largura_sup + largura_inf)
+    altura_media_px = 0.5 * (altura_esq + altura_dir)
+
+    if altura_media_px < 0.04 * altura_px:
+        avisos.append("altura_aparente_muito_baixa")
+
+    largura_real = max(float(np.hypot(*(dst_pts[1] - dst_pts[0]))), 1e-3)
+    altura_real = max(float(np.hypot(*(dst_pts[3] - dst_pts[0]))), 1e-3)
+    proporcao_real = largura_real / altura_real
+    proporcao_px = largura_media_px / max(altura_media_px, 1.0)
+
+    razao_distorcao = max(proporcao_px / max(proporcao_real, 1e-3), proporcao_real / max(proporcao_px, 1e-3))
+    if razao_distorcao > 6.0:
+        avisos.append(f"proporcao_suspeita(px={proporcao_px:.2f},real={proporcao_real:.2f})")
+
+    # 5. Estabilidade da matriz H e erro básico de reprojeção
+    if not motivos_criticos:
+        matriz_h = cv2.getPerspectiveTransform(src_pts, dst_pts)
+        det_h = abs(float(np.linalg.det(matriz_h))) if np.isfinite(matriz_h).all() else 0.0
+        if not np.isfinite(matriz_h).all() or det_h < 1e-12:
+            motivos_criticos.append("matriz_homografia_singular")
+        else:
+            projetados = cv2.perspectiveTransform(src_pts.reshape(-1, 1, 2), matriz_h).reshape(-1, 2)
+            erros = np.hypot(projetados[:, 0] - dst_pts[:, 0], projetados[:, 1] - dst_pts[:, 1])
+            erro_reproj_max_m = float(np.max(erros)) if len(erros) > 0 and np.isfinite(erros).all() else float("inf")
+            if not np.isfinite(erro_reproj_max_m) or erro_reproj_max_m > 0.50:
+                motivos_criticos.append(f"erro_reprojecao_alto({erro_reproj_max_m:.3f}m)")
+            elif erro_reproj_max_m > 0.15:
+                avisos.append(f"erro_reprojecao_moderado({erro_reproj_max_m:.3f}m)")
+
+    todos_motivos = motivos_criticos + avisos
+    return {
+        "valido": len(motivos_criticos) == 0,
+        "suspeito": len(todos_motivos) > 0,
+        "motivos": todos_motivos,
+        "area_px2": round(area_px, 1),
+        "area_frac_frame": round(area_frac, 4),
+        "erro_reprojecao_max_m": round(erro_reproj_max_m, 4) if np.isfinite(erro_reproj_max_m) else None,
+        "proporcao_px": round(proporcao_px, 3),
+        "proporcao_real": round(proporcao_real, 3),
+    }
+
+
 def calcular_homografia(
     pontos_pixel: Optional[Sequence[Sequence[float]]],
     preset_medida: str = "grande_area",
     dimensoes_custom: Optional[Sequence[float]] = None,
     frame_size: Tuple[int, int] = (1920, 1080),
+    info_out: Optional[Dict[str, Any]] = None,
 ) -> np.ndarray:
     """Calcula a matriz de homografia 3x3 (pixels -> metros reais) via cv2.getPerspectiveTransform.
 
@@ -137,38 +275,12 @@ def calcular_homografia(
         preset_medida: Chave em PRESETS_MEDIDAS_CAMPO ('grande_area', 'meio_campo', 'personalizado').
         dimensoes_custom: Tupla (largura_m, altura_m) obrigatória quando preset_medida='personalizado'.
         frame_size: Dimensões (largura_px, altura_px) do vídeo para escalar o fallback automático.
+        info_out: Dicionário opcional preenchido com metadados da validação geométrica.
 
     Returns:
         Matriz numpy (3, 3) float64 que projeta pontos da imagem para coordenadas métricas (X, Y).
     """
     largura_m, altura_m = _resolver_dimensoes_reais(preset_medida, dimensoes_custom)
-
-    src_pts: Optional[np.ndarray] = None
-    if pontos_pixel is not None and len(pontos_pixel) == 4:
-        try:
-            candidatos = np.asarray(pontos_pixel, dtype=np.float32).reshape(4, 2)
-            if _quadrilatero_valido(candidatos):
-                # Reordena caso o quadrilátero tenha sido clicado fora de sequência horária
-                area_original = float(cv2.contourArea(candidatos))
-                area_hull = float(cv2.contourArea(cv2.convexHull(candidatos)))
-                if area_original < 0.90 * area_hull:
-                    candidatos = _ordenar_quatro_pontos_horario(candidatos)
-                src_pts = candidatos
-            else:
-                logger.warning(
-                    "Pontos de calibração degenerados ou colineares; ativando fallback automático."
-                )
-        except (TypeError, ValueError):
-            logger.warning("Formato inválido em pontos_pixel; ativando fallback automático.")
-    else:
-        logger.info(
-            "Menos de 4 pontos enviados (recebido=%s); ativando calibração fallback automática.",
-            0 if pontos_pixel is None else len(pontos_pixel),
-        )
-
-    if src_pts is None:
-        src_pts = _pontos_fallback_canonicos(frame_size=frame_size)
-
     dst_pts = np.array(
         [
             [0.0, 0.0],
@@ -179,11 +291,81 @@ def calcular_homografia(
         dtype=np.float32,
     )
 
+    src_pts: Optional[np.ndarray] = None
+    usou_fallback = False
+    validacao: Optional[Dict[str, Any]] = None
+
+    if pontos_pixel is not None and len(pontos_pixel) == 4:
+        try:
+            candidatos = np.asarray(pontos_pixel, dtype=np.float32).reshape(4, 2)
+            # Reordena caso o quadrilátero tenha sido clicado fora de sequência horária
+            if _quadrilatero_valido(candidatos):
+                area_original = float(cv2.contourArea(candidatos))
+                area_hull = float(cv2.contourArea(cv2.convexHull(candidatos)))
+                if area_original < 0.90 * area_hull:
+                    candidatos = _ordenar_quatro_pontos_horario(candidatos)
+
+            validacao = validar_geometria_homografia(candidatos, dst_pts, frame_size=frame_size)
+            if validacao["valido"]:
+                src_pts = candidatos
+                if validacao["suspeito"]:
+                    logger.warning(
+                        "[ALERTA_HOMOGRAFIA] preset=%s origem=manual motivos=%s "
+                        "area_frame=%.2f%% reproj_max=%s proporcao_px=%.2f proporcao_real=%.2f",
+                        preset_medida,
+                        ",".join(validacao["motivos"]),
+                        validacao["area_frac_frame"] * 100.0,
+                        validacao["erro_reprojecao_max_m"],
+                        validacao["proporcao_px"],
+                        validacao["proporcao_real"],
+                    )
+            else:
+                usou_fallback = True
+                logger.warning(
+                    "[ALERTA_HOMOGRAFIA] preset=%s origem=manual_rejeitada fallback=auto motivos=%s "
+                    "area_frame=%.2f%%",
+                    preset_medida,
+                    ",".join(validacao["motivos"]),
+                    validacao["area_frac_frame"] * 100.0,
+                )
+        except (TypeError, ValueError):
+            usou_fallback = True
+            logger.warning(
+                "[ALERTA_HOMOGRAFIA] preset=%s origem=formato_invalido fallback=auto",
+                preset_medida,
+            )
+    else:
+        usou_fallback = True
+        logger.info(
+            "Menos de 4 pontos enviados (recebido=%s); ativando calibração fallback automática.",
+            0 if pontos_pixel is None else len(pontos_pixel),
+        )
+
+    if src_pts is None:
+        src_pts = _pontos_fallback_canonicos(frame_size=frame_size)
+        validacao_fb = validar_geometria_homografia(src_pts, dst_pts, frame_size=frame_size)
+        if validacao is None:
+            validacao = validacao_fb
+
     matriz_homografia = cv2.getPerspectiveTransform(src_pts, dst_pts)
     if not np.isfinite(matriz_homografia).all() or abs(float(np.linalg.det(matriz_homografia))) < 1e-12:
-        logger.warning("Matriz de homografia instável; recalculando com pontos fallback canônicos.")
+        usou_fallback = True
+        logger.warning(
+            "[ALERTA_HOMOGRAFIA] preset=%s motivo=matriz_instavel fallback=auto",
+            preset_medida,
+        )
         src_fallback = _pontos_fallback_canonicos(frame_size=frame_size)
         matriz_homografia = cv2.getPerspectiveTransform(src_fallback, dst_pts)
+
+    if info_out is not None:
+        info_out.clear()
+        info_out.update(
+            {
+                **(validacao or {}),
+                "usou_fallback": usou_fallback,
+                "preset_medida": preset_medida,
+            }
+        )
 
     return matriz_homografia.astype(np.float64)
 

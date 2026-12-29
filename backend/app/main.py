@@ -43,7 +43,7 @@ except Exception:
     pass
 from fastapi import BackgroundTasks, Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -63,28 +63,78 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("5playsports.api")
 
 
-def _obter_ram_mb() -> float:
-    """Lê VmRSS atual via /proc/self/status (Linux) ou pico via resource.getrusage."""
+def _obter_metricas_ram() -> Dict[str, float]:
+    """Lê VmRSS atual e VmHWM (pico) via /proc/self/status (Linux) ou resource.getrusage."""
+    rss_mb = -1.0
+    peak_rss_mb = -1.0
     try:
         with open("/proc/self/status", "r", encoding="utf-8") as status_file:
             for linha in status_file:
                 if linha.startswith("VmRSS:"):
-                    kb = float(linha.split()[1])
-                    return kb / 1024.0
+                    rss_mb = float(linha.split()[1]) / 1024.0
+                elif linha.startswith("VmHWM:"):
+                    peak_rss_mb = float(linha.split()[1]) / 1024.0
     except OSError:
         pass
-    try:
-        import resource
+    if peak_rss_mb < 0:
+        try:
+            import resource
 
-        return float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) / 1024.0
-    except Exception:
-        return -1.0
+            peak_rss_mb = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) / 1024.0
+        except Exception:
+            peak_rss_mb = rss_mb
+    if rss_mb < 0:
+        rss_mb = peak_rss_mb
+    return {
+        "rss_mb": round(rss_mb, 1) if rss_mb >= 0 else -1.0,
+        "peak_rss_mb": round(peak_rss_mb, 1) if peak_rss_mb >= 0 else -1.0,
+    }
+
+
+def _obter_ram_mb() -> float:
+    """Mantém leitura direta de VmRSS atual em MB para logs enxutos."""
+    return _obter_metricas_ram()["rss_mb"]
 
 
 def _log_uso_ram(sessao_id: str, etapa: str) -> None:
     ram_mb = _obter_ram_mb()
     if ram_mb >= 0:
         logger.info("[RAM] sessao=%s etapa=%s VmRSS=%.1f MB", sessao_id, etapa, ram_mb)
+
+
+def _emitir_log_job(
+    job_id: str,
+    status: str,
+    duration_ms: Optional[Dict[str, float]] = None,
+    error_code: Optional[str] = None,
+    extra: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Emite linha JSON estruturada por job com tempos por etapa e pico de RSS."""
+    ram = _obter_metricas_ram()
+    payload: Dict[str, Any] = {
+        "job_id": job_id,
+        "status": status,
+        "duration_ms": duration_ms or {},
+        "rss_mb": ram["rss_mb"],
+        "peak_rss_mb": ram["peak_rss_mb"],
+        "error_code": error_code,
+    }
+    if extra:
+        payload.update(extra)
+    nivel = logging.ERROR if status == "error" else logging.INFO
+    logger.log(nivel, "%s", json.dumps(payload, ensure_ascii=False))
+
+
+def _ler_env_float(nome: str, padrao: float, minimo: float = 0.01) -> float:
+    bruto = (os.environ.get(nome) or "").strip()
+    if not bruto:
+        return padrao
+    try:
+        return max(minimo, float(bruto))
+    except ValueError:
+        logger.warning("Variável %s inválida (%r); usando padrão %.2f.", nome, bruto, padrao)
+        return padrao
+
 
 # Diretórios base do back-end
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -98,22 +148,31 @@ OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
 MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
 EXTENSOES_VIDEO_PERMITIDAS = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"}
-MAX_DURACAO_UPLOAD_SEG = 30.0
-MAX_IDADE_ARQUIVOS_SEG = 2 * 60 * 60  # 2 horas
+MAX_DURACAO_UPLOAD_SEG = _ler_env_float("MAX_CLIP_DURATION_SEC", 30.0, minimo=1.0)
+MAX_UPLOAD_MB = _ler_env_float("MAX_UPLOAD_MB", 60.0, minimo=1.0)
+MAX_UPLOAD_BYTES = int(MAX_UPLOAD_MB * 1024 * 1024)
+OUTPUT_TTL_HOURS = _ler_env_float("OUTPUT_TTL_HOURS", 2.0, minimo=0.05)
+MAX_IDADE_ARQUIVOS_SEG = int(OUTPUT_TTL_HOURS * 3600)
+RETRY_AFTER_SEG = max(1, int(_ler_env_float("RETRY_AFTER_SEC", 15.0, minimo=1.0)))
 REGEX_SESSAO_ID = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
 
 # Armazenamento em memória apoiado por persistência local em JSON
 SESSOES_MEMORIA: Dict[str, Dict[str, Any]] = {}
 _ULTIMA_LIMPEZA_TS: float = 0.0
-# Trava global para impedir 2 processamentos simultâneos (protege contra OOM em 512 MB RAM)
+# Trava global para impedir 2 processamentos simultâneos (protege worker WEB_CONCURRENCY=1 contra OOM)
 PROCESSAMENTO_LOCK = threading.Lock()
 UPLOAD_CHUNK_BYTES = 256 * 1024  # 256 KB
 
 
-def limpar_arquivos_temporarios_antigos(max_idade_seg: int = MAX_IDADE_ARQUIVOS_SEG) -> int:
-    """Remove arquivos com mais de 2 horas em data/uploads e data/outputs."""
+def limpar_arquivos_temporarios_antigos(
+    max_idade_seg: Optional[int] = None,
+) -> Dict[str, Union[int, float]]:
+    """Remove arquivos mais antigos que OUTPUT_TTL_HOURS em data/uploads e data/outputs."""
+    limite_seg = MAX_IDADE_ARQUIVOS_SEG if max_idade_seg is None else int(max_idade_seg)
     agora = time.time()
     removidos = 0
+    bytes_liberados = 0
+
     for diretorio in (UPLOADS_DIR, OUTPUTS_DIR):
         if not diretorio.exists():
             continue
@@ -121,26 +180,35 @@ def limpar_arquivos_temporarios_antigos(max_idade_seg: int = MAX_IDADE_ARQUIVOS_
             if not item.is_file() or item.name == ".gitkeep":
                 continue
             try:
-                idade = agora - item.stat().st_mtime
-                if idade > max_idade_seg:
+                stat = item.stat()
+                idade = agora - stat.st_mtime
+                if idade > limite_seg:
+                    tamanho = int(stat.st_size)
                     item.unlink(missing_ok=True)
                     removidos += 1
+                    bytes_liberados += tamanho
                     if item.name.endswith("_sessao.json"):
                         sid = item.name.removesuffix("_sessao.json")
                         SESSOES_MEMORIA.pop(sid, None)
             except OSError:
                 logger.warning("Não foi possível remover arquivo temporário: %s", item)
 
+    mb_liberados = round(bytes_liberados / (1024.0 * 1024.0), 2)
     if removidos > 0:
-        logger.info("Limpeza automática removeu %d arquivo(s) com mais de 2h.", removidos)
-    return removidos
+        logger.info(
+            "[LIMPEZA_TTL] ttl_horas=%.2f arquivos_removidos=%d mb_liberados=%.2f",
+            limite_seg / 3600.0,
+            removidos,
+            mb_liberados,
+        )
+    return {"arquivos_removidos": removidos, "mb_liberados": mb_liberados}
 
 
-def _executar_limpeza_periodica() -> None:
-    """Evita varredura excessiva executando no máximo a cada 10 minutos."""
+def _executar_limpeza_periodica(forcar: bool = False) -> None:
+    """Executa limpeza oportunista antes de novos jobs (ou no máximo a cada 5 min se não forçada)."""
     global _ULTIMA_LIMPEZA_TS
     agora = time.time()
-    if agora - _ULTIMA_LIMPEZA_TS >= 600:
+    if forcar or (agora - _ULTIMA_LIMPEZA_TS >= 300):
         _ULTIMA_LIMPEZA_TS = agora
         limpar_arquivos_temporarios_antigos()
 
@@ -387,17 +455,28 @@ def _executar_pipeline_analise(
     dimensoes_parsed: Any,
     data: str,
     evento: str,
+    timings_ms: Optional[Dict[str, float]] = None,
+    homografia_info: Optional[Dict[str, Any]] = None,
 ) -> tuple[float, Dict[int, Dict[str, Any]]]:
-    """Executa inspeção, homografia, rastreamento e renderização de forma síncrona (em thread)."""
-    meta_video = _inspecionar_video(caminho_upload)
+    """Executa inspeção, homografia, rastreamento e renderização medindo duration_ms por etapa."""
+    etapas = timings_ms if timings_ms is not None else {}
 
+    t0 = time.perf_counter()
+    meta_video = _inspecionar_video(caminho_upload)
+    info_h: Dict[str, Any] = {}
     matriz_homografia = calcular_homografia(
         pontos_pixel=pontos_parsed,
         preset_medida=preset_norm,
         dimensoes_custom=dimensoes_parsed,
         frame_size=(meta_video["largura"], meta_video["altura"]),
+        info_out=info_h,
     )
+    if homografia_info is not None:
+        homografia_info.clear()
+        homografia_info.update(info_h)
+    etapas["decode"] = round((time.perf_counter() - t0) * 1000.0, 1)
 
+    t1 = time.perf_counter()
     dados_rastreamento = rastrear_atletas(
         video_path=caminho_upload,
         matriz_homografia=matriz_homografia,
@@ -406,8 +485,10 @@ def _executar_pipeline_analise(
         on_model_loaded=lambda backend: _log_uso_ram(sessao_id, f"apos_carregar_modelo({backend})"),
     )
     gc.collect()
+    etapas["onnx_track"] = round((time.perf_counter() - t1) * 1000.0, 1)
     _log_uso_ram(sessao_id, "apos_rastreamento")
 
+    t2 = time.perf_counter()
     duracao_efetiva = meta_video["duracao_seg"]
     if duracao_efetiva <= 0 and dados_rastreamento:
         duracao_efetiva = max(
@@ -422,7 +503,9 @@ def _executar_pipeline_analise(
         evento=evento,
         duracao_clipe_seg=duracao_efetiva,
     )
+    etapas["kinematics"] = round((time.perf_counter() - t2) * 1000.0, 1)
 
+    t3 = time.perf_counter()
     renderizar_video_anotado(
         video_path=caminho_upload,
         dados_rastreamento=dados_rastreamento,
@@ -431,6 +514,7 @@ def _executar_pipeline_analise(
         metricas_cinematicas=metricas_iniciais,
     )
     gc.collect()
+    etapas["render"] = round((time.perf_counter() - t3) * 1000.0, 1)
     _log_uso_ram(sessao_id, "apos_renderizacao")
 
     return duracao_efetiva, dados_rastreamento
@@ -447,11 +531,20 @@ async def analisar_video(
     dimensoes_custom: Optional[str] = Form(None),
 ) -> Dict[str, Any]:
     """Executa o pipeline completo (homografia + tracking + cinemática + vídeo anotado)."""
-    background_tasks.add_task(_executar_limpeza_periodica)
+    job_id = uuid.uuid4().hex[:12]
+    job_inicio = time.perf_counter()
+    timings_ms: Dict[str, float] = {}
+    homografia_info: Dict[str, Any] = {}
+
+    # Limpeza oportunista antes de salvar um novo job
+    _executar_limpeza_periodica(forcar=False)
+    background_tasks.add_task(_executar_limpeza_periodica, False)
+
     nome_arquivo = Path(file.filename or "clipe.mp4").name
     extensao = Path(nome_arquivo).suffix.lower() or ".mp4"
     if extensao not in EXTENSOES_VIDEO_PERMITIDAS:
         await file.close()
+        _emitir_log_job(job_id, status="rejected", error_code="UNSUPPORTED_MEDIA")
         raise HTTPException(
             status_code=400,
             detail=f"Formato de vídeo não suportado: '{extensao}'.",
@@ -460,6 +553,7 @@ async def analisar_video(
     preset_norm = preset_medida.strip().lower().replace("-", "_")
     if preset_norm not in PRESETS_MEDIDAS_CAMPO:
         await file.close()
+        _emitir_log_job(job_id, status="rejected", error_code="INVALID_PRESET")
         raise HTTPException(
             status_code=422,
             detail=f"preset_medida inválido. Use: {list(PRESETS_MEDIDAS_CAMPO.keys())}.",
@@ -470,24 +564,44 @@ async def analisar_video(
 
     if not PROCESSAMENTO_LOCK.acquire(blocking=False):
         await file.close()
-        raise HTTPException(
+        _emitir_log_job(
+            job_id,
+            status="busy",
+            error_code="WORKER_BUSY",
+            extra={"retry_after_sec": RETRY_AFTER_SEG},
+        )
+        return JSONResponse(
             status_code=429,
-            detail="O servidor já está processando outro vídeo. Aguarde a conclusão e tente novamente.",
+            content={
+                "detail": "O servidor já está processando outro vídeo. Aguarde alguns segundos e tente novamente.",
+                "error_code": "WORKER_BUSY",
+                "retry_after_sec": RETRY_AFTER_SEG,
+            },
+            headers={"Retry-After": str(RETRY_AFTER_SEG)},
         )
 
-    sessao_id = uuid.uuid4().hex[:12]
+    sessao_id = job_id
     caminho_upload = UPLOADS_DIR / f"{sessao_id}{extensao}"
     caminho_video_anotado = OUTPUTS_DIR / f"{sessao_id}_anotado.mp4"
 
     try:
+        # Garante espaço livre removendo arquivos vencidos (TTL) antes de gravar novo upload
+        _executar_limpeza_periodica(forcar=True)
         _log_uso_ram(sessao_id, "antes_upload")
-        # Grava o upload em disco em streaming (blocos de 256 KB), sem carregar o arquivo inteiro na RAM
+        # Grava o upload em disco em streaming (blocos de 256 KB), respeitando MAX_UPLOAD_MB
+        bytes_recebidos = 0
         try:
             with caminho_upload.open("wb") as buffer:
                 while True:
                     chunk = await file.read(UPLOAD_CHUNK_BYTES)
                     if not chunk:
                         break
+                    bytes_recebidos += len(chunk)
+                    if bytes_recebidos > MAX_UPLOAD_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"Arquivo excede o limite máximo de {MAX_UPLOAD_MB:.0f} MB.",
+                        )
                     buffer.write(chunk)
         finally:
             await file.close()
@@ -504,15 +618,29 @@ async def analisar_video(
             dimensoes_parsed,
             data,
             evento,
+            timings_ms,
+            homografia_info,
         )
-    except HTTPException:
+    except HTTPException as exc:
         caminho_upload.unlink(missing_ok=True)
+        timings_ms["total"] = round((time.perf_counter() - job_inicio) * 1000.0, 1)
+        codigo = "PAYLOAD_TOO_LARGE" if exc.status_code == 413 else f"HTTP_{exc.status_code}"
+        _emitir_log_job(job_id, status="error", duration_ms=timings_ms, error_code=codigo)
         raise
     except ValueError as exc:
         caminho_upload.unlink(missing_ok=True)
+        timings_ms["total"] = round((time.perf_counter() - job_inicio) * 1000.0, 1)
+        _emitir_log_job(job_id, status="error", duration_ms=timings_ms, error_code="VALIDATION_ERROR")
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         caminho_upload.unlink(missing_ok=True)
+        timings_ms["total"] = round((time.perf_counter() - job_inicio) * 1000.0, 1)
+        _emitir_log_job(
+            job_id,
+            status="error",
+            duration_ms=timings_ms,
+            error_code=type(exc).__name__,
+        )
         logger.exception("Erro ao processar vídeo da sessão %s.", sessao_id)
         raise HTTPException(
             status_code=500,
@@ -535,10 +663,24 @@ async def analisar_video(
         "dados_rastreamento": dados_rastreamento,
         "nomes_customizados": {},
         "ids_ocultos": [],
+        "homografia_validacao": homografia_info,
     }
     _salvar_sessao(sessao_id, estado_sessao)
 
     atletas = _montar_atletas_resposta(estado_sessao)
+    timings_ms["total"] = round((time.perf_counter() - job_inicio) * 1000.0, 1)
+    _emitir_log_job(
+        job_id,
+        status="ok",
+        duration_ms=timings_ms,
+        extra={
+            "atletas_validos": len(atletas),
+            "duracao_clipe_seg": round(duracao_efetiva, 2),
+            "homografia_suspeita": bool(homografia_info.get("suspeito", False)),
+            "homografia_fallback": bool(homografia_info.get("usou_fallback", False)),
+            "homografia_motivos": homografia_info.get("motivos", []),
+        },
+    )
     return {
         "sessao_id": sessao_id,
         "video_anotado_url": estado_sessao["video_anotado_url"],
