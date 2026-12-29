@@ -13,6 +13,7 @@ navegadores web (`avc1` com fallback automático para `mp4v`) contendo:
 from __future__ import annotations
 
 import gc
+import inspect
 import logging
 import os
 import shutil
@@ -306,6 +307,22 @@ def _criar_anotadores_supervision() -> Tuple[Any, Any, Any]:
 
     paleta = sv.ColorPalette.from_hex(PALETA_ATLETAS_HEX)
 
+    label_kwargs: Dict[str, Any] = {
+        "color": paleta,
+        "text_color": sv.Color.from_hex("#111827"),
+        "text_scale": 0.45,
+        "text_thickness": 1,
+        "text_padding": 4,
+    }
+    try:
+        label_params = inspect.signature(sv.LabelAnnotator.__init__).parameters
+        if "text_position" in label_params:
+            label_kwargs["text_position"] = sv.Position.TOP_CENTER
+        if "color_lookup" in label_params:
+            label_kwargs["color_lookup"] = sv.ColorLookup.TRACK
+    except (TypeError, ValueError):
+        pass
+
     try:
         ellipse_annotator = sv.EllipseAnnotator(
             color=paleta,
@@ -319,15 +336,6 @@ def _criar_anotadores_supervision() -> Tuple[Any, Any, Any]:
             thickness=2,
             color_lookup=sv.ColorLookup.TRACK,
         )
-        label_annotator = sv.LabelAnnotator(
-            color=paleta,
-            text_color=sv.Color.from_hex("#111827"),
-            text_scale=0.45,
-            text_thickness=1,
-            text_padding=4,
-            position=sv.Position.TOP_CENTER,
-            color_lookup=sv.ColorLookup.TRACK,
-        )
     except TypeError:
         # Compatibilidade caso a versão instalada do supervision use assinatura simplificada
         ellipse_annotator = sv.EllipseAnnotator(color=paleta, thickness=2)
@@ -337,15 +345,8 @@ def _criar_anotadores_supervision() -> Tuple[Any, Any, Any]:
             trace_length=25,
             thickness=2,
         )
-        label_annotator = sv.LabelAnnotator(
-            color=paleta,
-            text_color=sv.Color.from_hex("#111827"),
-            text_scale=0.45,
-            text_thickness=1,
-            text_padding=4,
-            position=sv.Position.TOP_CENTER,
-        )
 
+    label_annotator = sv.LabelAnnotator(**label_kwargs)
     return ellipse_annotator, trace_annotator, label_annotator
 
 
