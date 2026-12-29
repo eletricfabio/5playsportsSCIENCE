@@ -395,7 +395,7 @@ def _suavizar_serie_e_velocidades(
     }
 
 
-def _criar_bytetrack(fps: float) -> sv.ByteTrack:
+def _criar_bytetrack(fps: float) -> Any:
     """Instancia sv.ByteTrack com buffer estendido para evitar troca de IDs em oclusões."""
     fps_int = max(1, int(round(fps)))
     lost_buffer = max(30, int(round(fps_int * 1.5)))
@@ -466,7 +466,13 @@ def rastrear_atletas(
                 raise ValueError("matriz_homografia deve ser uma matriz numpy 3x3 finita.")
 
         modelo = YOLO(model_path)
-        tracker = _criar_bytetrack(fps)
+        usar_sv_bytetrack = hasattr(sv, "ByteTrack")
+        tracker = _criar_bytetrack(fps) if usar_sv_bytetrack else None
+        if not usar_sv_bytetrack:
+            logger.warning(
+                "supervision %s não expõe ByteTrack; usando tracking nativo ByteTrack do Ultralytics.",
+                getattr(sv, "__version__", "desconhecida"),
+            )
         compensador_camera = _CompensadorPanoramicoOpticalFlow(largura_px, altura_px)
 
         observacoes_por_atleta: Dict[int, List[Tuple[float, float, float, Tuple[float, float, float, float]]]] = {}
@@ -487,14 +493,25 @@ def rastrear_atletas(
             h_efetiva = h_base @ c_t_para_ref
 
             # Detecção YOLO11n filtrada exclusivamente para classe 0 ('person')
-            resultados = modelo.predict(
-                frame,
-                classes=[0],
-                conf=conf_threshold,
-                verbose=False,
-            )
-            deteccoes = sv.Detections.from_ultralytics(resultados[0])
-            deteccoes_rastreadas = tracker.update_with_detections(deteccoes)
+            if usar_sv_bytetrack and tracker is not None:
+                resultados = modelo.predict(
+                    frame,
+                    classes=[0],
+                    conf=conf_threshold,
+                    verbose=False,
+                )
+                deteccoes = sv.Detections.from_ultralytics(resultados[0])
+                deteccoes_rastreadas = tracker.update_with_detections(deteccoes)
+            else:
+                resultados = modelo.track(
+                    frame,
+                    classes=[0],
+                    conf=conf_threshold,
+                    persist=True,
+                    tracker="bytetrack.yaml",
+                    verbose=False,
+                )
+                deteccoes_rastreadas = sv.Detections.from_ultralytics(resultados[0])
 
             if len(deteccoes_rastreadas) > 0 and deteccoes_rastreadas.tracker_id is not None:
                 xyxy = deteccoes_rastreadas.xyxy
