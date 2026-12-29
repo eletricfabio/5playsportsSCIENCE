@@ -12,6 +12,7 @@ disponibilizando CORS liberado, arquivos estáticos em `/outputs` e os endpoints
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import gc
 import json
 import logging
 import os
@@ -380,6 +381,7 @@ async def analisar_video(
             max_duracao_seg=MAX_DURACAO_UPLOAD_SEG,
             model_path=_resolver_caminho_modelo(),
         )
+        gc.collect()
 
         duracao_efetiva = meta_video["duracao_seg"]
         if duracao_efetiva <= 0 and dados_rastreamento:
@@ -403,6 +405,7 @@ async def analisar_video(
             max_duracao_seg=MAX_DURACAO_UPLOAD_SEG,
             metricas_cinematicas=metricas_iniciais,
         )
+        gc.collect()
     except HTTPException:
         caminho_upload.unlink(missing_ok=True)
         raise

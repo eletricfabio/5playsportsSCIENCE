@@ -212,7 +212,12 @@ class _CompensadorPanoramicoOpticalFlow:
     def __init__(self, largura_px: int, altura_px: int) -> None:
         self.largura_px = largura_px
         self.altura_px = altura_px
-        self.diag_px = float(np.hypot(largura_px, altura_px))
+        # Reduz resolução interna do Optical Flow (máx. 640px) para economizar CPU/RAM em servidores gratuitos
+        self.escala_flow = min(1.0, 640.0 / float(max(largura_px, 1)))
+        self.flow_w = max(1, int(round(largura_px * self.escala_flow)))
+        self.flow_h = max(1, int(round(altura_px * self.escala_flow)))
+        self.inv_escala = 1.0 / self.escala_flow
+        self.diag_px = float(np.hypot(self.flow_w, self.flow_h))
         self.prev_gray: Optional[np.ndarray] = None
         self.prev_pts: Optional[np.ndarray] = None
         # Matriz acumulada que mapeia pixels do frame atual t -> frame de referência 0
@@ -227,17 +232,17 @@ class _CompensadorPanoramicoOpticalFlow:
 
     def _criar_mascara_fundo(self, bboxes: Optional[np.ndarray]) -> np.ndarray:
         """Cria máscara binária ignorando atletas em movimento e bordas extremas (placar/HUD)."""
-        mascara = np.full((self.altura_px, self.largura_px), 255, dtype=np.uint8)
-        margem_y = int(0.05 * self.altura_px)
+        mascara = np.full((self.flow_h, self.flow_w), 255, dtype=np.uint8)
+        margem_y = int(0.05 * self.flow_h)
         mascara[:margem_y, :] = 0
 
         if bboxes is not None and len(bboxes) > 0:
-            pad = 12
+            pad = max(4, int(round(12 * self.escala_flow)))
             for box in bboxes:
-                x1 = max(0, int(box[0]) - pad)
-                y1 = max(0, int(box[1]) - pad)
-                x2 = min(self.largura_px, int(box[2]) + pad)
-                y2 = min(self.altura_px, int(box[3]) + pad)
+                x1 = max(0, int(box[0] * self.escala_flow) - pad)
+                y1 = max(0, int(box[1] * self.escala_flow) - pad)
+                x2 = min(self.flow_w, int(box[2] * self.escala_flow) + pad)
+                y2 = min(self.flow_h, int(box[3] * self.escala_flow) + pad)
                 mascara[y1:y2, x1:x2] = 0
         return mascara
 
@@ -246,15 +251,21 @@ class _CompensadorPanoramicoOpticalFlow:
         return cv2.goodFeaturesToTrack(
             gray,
             mask=mascara,
-            maxCorners=200,
+            maxCorners=160,
             qualityLevel=0.01,
-            minDistance=20,
+            minDistance=max(10, int(round(20 * self.escala_flow))),
             blockSize=7,
         )
 
     def atualizar(self, frame_bgr: np.ndarray, bboxes_prev: Optional[np.ndarray] = None) -> np.ndarray:
         """Atualiza a estimativa de câmera para o frame atual e retorna C_{0 <- t} (3x3)."""
-        curr_gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        if self.escala_flow < 1.0:
+            frame_flow = cv2.resize(
+                frame_bgr, (self.flow_w, self.flow_h), interpolation=cv2.INTER_AREA
+            )
+            curr_gray = cv2.cvtColor(frame_flow, cv2.COLOR_BGR2GRAY)
+        else:
+            curr_gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
 
         if self.prev_gray is None:
             self.prev_gray = curr_gray
@@ -277,7 +288,7 @@ class _CompensadorPanoramicoOpticalFlow:
                 if len(pts_ant) >= 12:
                     deslocamento_mediano = float(np.median(np.linalg.norm(pts_atu - pts_ant, axis=1)))
                     # Só aplica transformação quando há movimento real acima do ruído subpixel
-                    if deslocamento_mediano >= 0.25:
+                    if deslocamento_mediano >= 0.25 * self.escala_flow:
                         affine, inliers = cv2.estimateAffinePartial2D(
                             pts_ant,
                             pts_atu,
@@ -288,9 +299,10 @@ class _CompensadorPanoramicoOpticalFlow:
                         )
                         if affine is not None and inliers is not None and int(inliers.sum()) >= 10:
                             a, b, tx = float(affine[0, 0]), float(affine[0, 1]), float(affine[0, 2])
+                            ty = float(affine[1, 2])
                             escala = float(np.hypot(a, b))
                             rot_deg = float(np.degrees(np.arctan2(b, a)))
-                            translacao = float(np.hypot(tx, float(affine[1, 2])))
+                            translacao = float(np.hypot(tx, ty))
 
                             # Trava de estabilidade contra outliers em gramados homogêneos
                             if (
@@ -299,7 +311,12 @@ class _CompensadorPanoramicoOpticalFlow:
                                 and translacao <= 0.15 * self.diag_px
                             ):
                                 m_prev_para_curr = np.eye(3, dtype=np.float64)
-                                m_prev_para_curr[:2, :] = affine
+                                m_prev_para_curr[0, 0] = a
+                                m_prev_para_curr[0, 1] = b
+                                m_prev_para_curr[0, 2] = tx * self.inv_escala
+                                m_prev_para_curr[1, 0] = float(affine[1, 0])
+                                m_prev_para_curr[1, 1] = float(affine[1, 1])
+                                m_prev_para_curr[1, 2] = ty * self.inv_escala
                                 if abs(float(np.linalg.det(m_prev_para_curr))) > 1e-6:
                                     m_curr_para_prev = np.linalg.inv(m_prev_para_curr)
                                     self.c_t_para_ref = self.c_t_para_ref @ m_curr_para_prev
@@ -395,6 +412,17 @@ def _suavizar_serie_e_velocidades(
     }
 
 
+_MODELO_CACHE: Dict[str, Any] = {}
+
+
+def _obter_modelo_yolo(model_path: str) -> Any:
+    """Reaproveita o modelo YOLO em memória para evitar recarga e picos de RAM."""
+    chave = str(model_path)
+    if chave not in _MODELO_CACHE:
+        _MODELO_CACHE[chave] = YOLO(chave)
+    return _MODELO_CACHE[chave]
+
+
 def _criar_bytetrack(fps: float) -> Any:
     """Instancia sv.ByteTrack com buffer estendido para evitar troca de IDs em oclusões."""
     fps_int = max(1, int(round(fps)))
@@ -465,7 +493,7 @@ def rastrear_atletas(
             if h_base.shape != (3, 3) or not np.isfinite(h_base).all():
                 raise ValueError("matriz_homografia deve ser uma matriz numpy 3x3 finita.")
 
-        modelo = YOLO(model_path)
+        modelo = _obter_modelo_yolo(model_path)
         usar_sv_bytetrack = hasattr(sv, "ByteTrack")
         tracker = _criar_bytetrack(fps) if usar_sv_bytetrack else None
         if not usar_sv_bytetrack:

@@ -51,24 +51,45 @@ function getInitialApiUrl(): string {
 }
 
 function formatNetworkError(err: unknown, apiBaseUrl: string, fallbackMessage: string): string {
+  if (err instanceof DOMException && err.name === 'AbortError') {
+    return `O servidor em ${apiBaseUrl} demorou demais para responder (timeout). Se estiver no Render gratuito, aguarde alguns segundos enquanto a instância acorda e tente novamente.`;
+  }
   if (err instanceof TypeError) {
     const isHttpsPage =
       typeof window !== 'undefined' && window.location.protocol === 'https:';
     const isHttpLocalTarget = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?/i.test(apiBaseUrl);
     const isHttpTarget = /^http:\/\//i.test(apiBaseUrl);
+    const isRenderTarget = /onrender\.com/i.test(apiBaseUrl);
 
     if (isHttpsPage && isHttpLocalTarget) {
-      return `Não foi possível conectar ao back-end em ${apiBaseUrl}. Este preview está rodando em HTTPS na nuvem e não consegue acessar um servidor em localhost. Faça o deploy da pasta backend/ (ex.: Hugging Face Spaces) e informe a URL HTTPS abaixo.`;
+      return `Não foi possível conectar ao back-end em ${apiBaseUrl}. Este preview está rodando em HTTPS na nuvem e não consegue acessar um servidor em localhost. Faça o deploy da pasta backend/ (ex.: Render ou Hugging Face Spaces) e informe a URL HTTPS abaixo.`;
     }
     if (isHttpsPage && isHttpTarget) {
       return `Não foi possível conectar a ${apiBaseUrl} porque a página está em HTTPS e bloqueia requisições HTTP (mixed content). Use uma URL HTTPS do back-end.`;
     }
-    return `Não foi possível conectar ao back-end FastAPI em ${apiBaseUrl}. Verifique se o servidor está ativo (Hugging Face Spaces ou uvicorn local na porta 7860) e tente novamente.`;
+    if (isRenderTarget) {
+      return `Falha de conexão com o back-end no Render (${apiBaseUrl}). Isso normalmente ocorre quando o serviço está reiniciando/sem deploy ativo (HTTP 502), acordando do modo de hibernação ou atingiu o limite de memória (512 MB no plano gratuito) ao processar um vídeo 1080p. Aguarde alguns segundos, verifique os logs do Render e tente novamente.`;
+    }
+    return `Não foi possível conectar ao back-end FastAPI em ${apiBaseUrl}. Verifique se o servidor está ativo (Render, Hugging Face Spaces ou uvicorn local na porta 7860) e tente novamente.`;
   }
   if (err instanceof Error && err.message) {
     return err.message;
   }
   return fallbackMessage;
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 20000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
 }
 
 interface ApiAthlete {
@@ -167,10 +188,19 @@ export default function App() {
         if (res.ok) {
           setApiHealthState('ok');
           setApiHealthMessage(null);
+        } else {
+          setApiHealthState('error');
+          setApiHealthMessage(
+            `O servidor respondeu com HTTP ${res.status} em /health (deploy em andamento, instância reiniciando ou indisponível).`
+          );
         }
       })
-      .catch(() => {
+      .catch((err) => {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
         setApiHealthState('error');
+        setApiHealthMessage(
+          formatNetworkError(err, apiBaseUrl, `Não foi possível verificar ${apiBaseUrl}/health.`)
+        );
       });
     return () => {
       controller.abort();
@@ -186,9 +216,11 @@ export default function App() {
     setApiError(null);
 
     try {
-      const response = await fetch(`${normalized}/health`);
+      const response = await fetchWithTimeout(`${normalized}/health`, {}, 25000);
       if (!response.ok) {
-        throw new Error(`Servidor respondeu com HTTP ${response.status} em /health.`);
+        throw new Error(
+          `Servidor respondeu com HTTP ${response.status} em /health. Se estiver no Render, aguarde o deploy concluir ou a instância acordar e tente novamente.`
+        );
       }
       setApiBaseUrl(normalized);
       try {
@@ -372,6 +404,34 @@ export default function App() {
     setCsvFeedback(null);
 
     try {
+      // Verifica se o servidor está ativo (útil após hibernação ou reinício 502 no Render)
+      let healthOk = false;
+      let lastHealthError: unknown = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const healthRes = await fetchWithTimeout(`${apiBaseUrl}/health`, {}, 20000);
+          if (healthRes.ok) {
+            healthOk = true;
+            setApiHealthState('ok');
+            setApiHealthMessage(null);
+            break;
+          }
+          lastHealthError = new Error(
+            `O back-end em ${apiBaseUrl} retornou HTTP ${healthRes.status} (serviço reiniciando, hibernando ou sem deploy ativo). Aguarde alguns segundos e tente novamente.`
+          );
+        } catch (healthErr) {
+          lastHealthError = healthErr;
+        }
+        if (attempt === 0) {
+          await new Promise((resolve) => window.setTimeout(resolve, 2500));
+        }
+      }
+      if (!healthOk) {
+        setApiHealthState('error');
+        setShowApiConfig(true);
+        throw lastHealthError || new Error(`Não foi possível alcançar ${apiBaseUrl}/health.`);
+      }
+
       const formData = new FormData();
       formData.append('file', selectedFile);
       formData.append('evento', evento.trim() || 'Treino Tático Sub-20');
@@ -416,7 +476,7 @@ export default function App() {
 
       passo2Ref.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     } catch (err) {
-      if (err instanceof TypeError) {
+      if (err instanceof TypeError || (err instanceof DOMException && err.name === 'AbortError')) {
         setApiHealthState('error');
         setShowApiConfig(true);
       }
@@ -714,7 +774,7 @@ export default function App() {
           <div className="bg-white border border-[#E1E2E4] rounded-md px-4 py-3 flex flex-col gap-2.5 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-bold text-[#111827]">
-                Endereço do Back-end FastAPI (Hugging Face Spaces ou servidor local)
+                Endereço do Back-end FastAPI (Render, Hugging Face Spaces ou servidor local)
               </span>
               <span
                 className={`font-mono font-semibold ${
@@ -741,7 +801,7 @@ export default function App() {
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') handleTestAndSaveApiUrl();
                 }}
-                placeholder="https://seu-usuario-seu-space.hf.space"
+                placeholder="https://seu-servico.onrender.com"
                 aria-label="URL do back-end FastAPI"
                 className="flex-1 bg-[#F0F1F3] border border-[#E1E2E4] rounded px-3 py-2 font-mono text-xs text-[#111827] focus:border-[#111827] focus:outline-none"
               />
