@@ -17,8 +17,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import cv2
 import numpy as np
 import pandas as pd
-import supervision as sv
-from ultralytics import YOLO
 
 logger = logging.getLogger("5playsports.vision_tracker")
 
@@ -416,19 +414,27 @@ _MODELO_CACHE: Dict[str, Any] = {}
 
 
 def _obter_modelo_yolo(model_path: str) -> Any:
-    """Reaproveita o modelo YOLO em memória para evitar recarga e picos de RAM."""
+    """Reaproveita o modelo YOLO em memória com lazy import para reduzir RAM no boot."""
     chave = str(model_path)
     if chave not in _MODELO_CACHE:
+        try:
+            import torch
+
+            torch.set_num_threads(1)
+        except Exception:
+            pass
+        from ultralytics import YOLO
+
         _MODELO_CACHE[chave] = YOLO(chave)
     return _MODELO_CACHE[chave]
 
 
-def _criar_bytetrack(fps: float) -> Any:
+def _criar_bytetrack(sv_mod: Any, fps: float) -> Any:
     """Instancia sv.ByteTrack com buffer estendido para evitar troca de IDs em oclusões."""
     fps_int = max(1, int(round(fps)))
     lost_buffer = max(30, int(round(fps_int * 1.5)))
     try:
-        return sv.ByteTrack(
+        return sv_mod.ByteTrack(
             track_activation_threshold=0.25,
             lost_track_buffer=lost_buffer,
             minimum_matching_threshold=0.80,
@@ -436,9 +442,9 @@ def _criar_bytetrack(fps: float) -> Any:
         )
     except TypeError:
         try:
-            return sv.ByteTrack(frame_rate=fps_int)
+            return sv_mod.ByteTrack(frame_rate=fps_int)
         except TypeError:
-            return sv.ByteTrack()
+            return sv_mod.ByteTrack()
 
 
 def rastrear_atletas(
@@ -466,6 +472,8 @@ def rastrear_atletas(
             "velocidades_kmh": [float, ...],
         }
     """
+    import supervision as sv
+
     caminho = Path(video_path)
     if not caminho.is_file():
         raise FileNotFoundError(f"Arquivo de vídeo não encontrado: {caminho}")
@@ -482,6 +490,12 @@ def rastrear_atletas(
         largura_px = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1920
         altura_px = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 1080
 
+        # Reduz frame enviado ao YOLO (máx. 960px) para economizar memória em instâncias de 512 MB
+        det_scale = min(1.0, 960.0 / float(max(largura_px, 1)))
+        det_w = max(1, int(round(largura_px * det_scale)))
+        det_h = max(1, int(round(altura_px * det_scale)))
+        inv_det_scale = 1.0 / det_scale
+
         if matriz_homografia is None:
             h_base = calcular_homografia(
                 pontos_pixel=None,
@@ -495,7 +509,7 @@ def rastrear_atletas(
 
         modelo = _obter_modelo_yolo(model_path)
         usar_sv_bytetrack = hasattr(sv, "ByteTrack")
-        tracker = _criar_bytetrack(fps) if usar_sv_bytetrack else None
+        tracker = _criar_bytetrack(sv, fps) if usar_sv_bytetrack else None
         if not usar_sv_bytetrack:
             logger.warning(
                 "supervision %s não expõe ByteTrack; usando tracking nativo ByteTrack do Ultralytics.",
@@ -520,21 +534,28 @@ def rastrear_atletas(
             c_t_para_ref = compensador_camera.atualizar(frame, bboxes_prev=bboxes_anteriores)
             h_efetiva = h_base @ c_t_para_ref
 
+            if det_scale < 1.0:
+                frame_det = cv2.resize(frame, (det_w, det_h), interpolation=cv2.INTER_AREA)
+            else:
+                frame_det = frame
+
             # Detecção YOLO11n filtrada exclusivamente para classe 0 ('person')
             if usar_sv_bytetrack and tracker is not None:
                 resultados = modelo.predict(
-                    frame,
+                    frame_det,
                     classes=[0],
                     conf=conf_threshold,
+                    imgsz=640,
                     verbose=False,
                 )
                 deteccoes = sv.Detections.from_ultralytics(resultados[0])
                 deteccoes_rastreadas = tracker.update_with_detections(deteccoes)
             else:
                 resultados = modelo.track(
-                    frame,
+                    frame_det,
                     classes=[0],
                     conf=conf_threshold,
+                    imgsz=640,
                     persist=True,
                     tracker="bytetrack.yaml",
                     verbose=False,
@@ -542,7 +563,11 @@ def rastrear_atletas(
                 deteccoes_rastreadas = sv.Detections.from_ultralytics(resultados[0])
 
             if len(deteccoes_rastreadas) > 0 and deteccoes_rastreadas.tracker_id is not None:
-                xyxy = deteccoes_rastreadas.xyxy
+                xyxy = (
+                    deteccoes_rastreadas.xyxy * inv_det_scale
+                    if det_scale < 1.0
+                    else deteccoes_rastreadas.xyxy
+                )
                 tracker_ids = deteccoes_rastreadas.tracker_id
                 bboxes_anteriores = xyxy
 

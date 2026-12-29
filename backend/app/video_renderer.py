@@ -21,7 +21,6 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, 
 
 import cv2
 import numpy as np
-import supervision as sv
 
 logger = logging.getLogger("5playsports.video_renderer")
 
@@ -284,8 +283,10 @@ def _converter_para_h264_web(temp_mp4: Path, destino_mp4: Path) -> None:
         )
 
 
-def _criar_anotadores_supervision() -> Tuple[sv.EllipseAnnotator, sv.TraceAnnotator, sv.LabelAnnotator]:
+def _criar_anotadores_supervision() -> Tuple[Any, Any, Any]:
     """Instancia os anotadores Supervision configurados para o padrão visual do campo."""
+    import supervision as sv
+
     paleta = sv.ColorPalette.from_hex(PALETA_ATLETAS_HEX)
 
     try:
@@ -354,6 +355,8 @@ def renderizar_video_anotado(
     Returns:
         `Path` do arquivo `.mp4` gerado.
     """
+    import supervision as sv
+
     caminho_entrada = Path(video_path)
     if not caminho_entrada.is_file():
         raise FileNotFoundError(f"Arquivo de vídeo não encontrado: {caminho_entrada}")
