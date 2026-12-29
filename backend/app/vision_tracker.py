@@ -1,0 +1,551 @@
+"""Módulo de calibração espacial (homografia) e rastreamento de atletas.
+
+5playsports SCIENCE — Passo 1:
+- Presets reais de campo para projeção em metros.
+- Homografia perspectiva (cv2.getPerspectiveTransform) com fallback automático.
+- Rastreamento frame a frame com Ultralytics YOLO11n (classe person) + Supervision ByteTrack.
+- Compensação simples de movimento panorâmico via Optical Flow (vídeos estilo Veo Cam, máx. 26s).
+- Série temporal e velocidades instantâneas suavizadas por tracker_id.
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+import cv2
+import numpy as np
+import pandas as pd
+import supervision as sv
+from ultralytics import YOLO
+
+logger = logging.getLogger("5playsports.vision_tracker")
+
+# Presets de medidas reais do campo (largura_m, altura_m) para homografia
+PRESETS_MEDIDAS_CAMPO: Dict[str, Optional[Tuple[float, float]]] = {
+    "grande_area": (40.3, 16.5),
+    "meio_campo": (52.5, 68.0),
+    "personalizado": None,
+}
+
+# Limite padrão de duração dos clipes (Veo Cam / vídeos curtos)
+MAX_DURACAO_VIDEO_SEG: float = 26.0
+# Trava fisiológica máxima em 38.0 km/h (≈ 10.556 m/s) contra ruídos/trepidação
+TRAVA_VELOCIDADE_MAX_KMH: float = 38.0
+VELOCIDADE_MAX_FISIOLOGICA_MS: float = TRAVA_VELOCIDADE_MAX_KMH / 3.6
+
+
+def _normalizar_nome_preset(preset_medida: str) -> str:
+    """Normaliza aliases de preset (ex: 'grande-area' -> 'grande_area')."""
+    chave = str(preset_medida or "grande_area").strip().lower().replace("-", "_")
+    if chave in ("society", "custom", "campo_reduzido"):
+        return "personalizado"
+    return chave
+
+
+def _resolver_dimensoes_reais(
+    preset_medida: str,
+    dimensoes_custom: Optional[Sequence[float]] = None,
+) -> Tuple[float, float]:
+    """Resolve (largura_m, altura_m) reais a partir do preset ou dimensões customizadas."""
+    chave = _normalizar_nome_preset(preset_medida)
+    if chave not in PRESETS_MEDIDAS_CAMPO:
+        raise ValueError(
+            f"Preset de medida inválido: '{preset_medida}'. "
+            f"Valores aceitos: {list(PRESETS_MEDIDAS_CAMPO.keys())}."
+        )
+
+    if chave == "personalizado":
+        if dimensoes_custom is None or len(dimensoes_custom) != 2:
+            logger.warning(
+                "Preset 'personalizado' sem dimensoes_custom válidas; "
+                "aplicando fallback padrão (30.0m x 50.0m)."
+            )
+            return (30.0, 50.0)
+        largura_m = float(dimensoes_custom[0])
+        altura_m = float(dimensoes_custom[1])
+        if not np.isfinite(largura_m) or not np.isfinite(altura_m) or largura_m <= 0 or altura_m <= 0:
+            raise ValueError(
+                f"Dimensões customizadas devem ser positivas e finitas, recebido: {dimensoes_custom}."
+            )
+        return (largura_m, altura_m)
+
+    medidas = PRESETS_MEDIDAS_CAMPO[chave]
+    assert medidas is not None
+    return (float(medidas[0]), float(medidas[1]))
+
+
+def _pontos_fallback_canonicos(frame_size: Tuple[int, int] = (1920, 1080)) -> np.ndarray:
+    """Gera 4 pontos trapezoidais automáticos compatíveis com câmera elevada lateral (Veo Cam)."""
+    largura_px = max(float(frame_size[0]), 640.0)
+    altura_px = max(float(frame_size[1]), 360.0)
+    return np.array(
+        [
+            [0.20 * largura_px, 0.35 * altura_px],  # P1: superior esquerdo
+            [0.80 * largura_px, 0.35 * altura_px],  # P2: superior direito
+            [0.92 * largura_px, 0.85 * altura_px],  # P3: inferior direito
+            [0.08 * largura_px, 0.85 * altura_px],  # P4: inferior esquerdo
+        ],
+        dtype=np.float32,
+    )
+
+
+def _ordenar_quatro_pontos_horario(pts: np.ndarray) -> np.ndarray:
+    """Ordena 4 pontos em [sup-esq, sup-dir, inf-dir, inf-esq] caso estejam fora de ordem."""
+    soma = pts.sum(axis=1)
+    diff = np.diff(pts, axis=1).reshape(-1)
+    sup_esq = pts[np.argmin(soma)]
+    inf_dir = pts[np.argmax(soma)]
+    sup_dir = pts[np.argmin(diff)]
+    inf_esq = pts[np.argmax(diff)]
+    return np.array([sup_esq, sup_dir, inf_dir, inf_esq], dtype=np.float32)
+
+
+def _quadrilatero_valido(pts: np.ndarray, area_minima_px2: float = 100.0) -> bool:
+    """Verifica se os 4 pontos formam um quadrilátero convexo não degenerado."""
+    if pts.shape != (4, 2) or not np.isfinite(pts).all():
+        return False
+    hull = cv2.convexHull(pts)
+    if len(hull) < 4:
+        return False
+    area = float(cv2.contourArea(hull))
+    return area >= area_minima_px2
+
+
+def calcular_homografia(
+    pontos_pixel: Optional[Sequence[Sequence[float]]],
+    preset_medida: str = "grande_area",
+    dimensoes_custom: Optional[Sequence[float]] = None,
+    frame_size: Tuple[int, int] = (1920, 1080),
+) -> np.ndarray:
+    """Calcula a matriz de homografia 3x3 (pixels -> metros reais) via cv2.getPerspectiveTransform.
+
+    Args:
+        pontos_pixel: Sequência com 4 coordenadas [[x1, y1], [x2, y2], [x3, y3], [x4, y4]]
+            em pixels (ordem esperada: P1 sup-esq, P2 sup-dir, P3 inf-dir, P4 inf-esq).
+            Caso seja None ou não contenha 4 pontos válidos, aplica fallback automático.
+        preset_medida: Chave em PRESETS_MEDIDAS_CAMPO ('grande_area', 'meio_campo', 'personalizado').
+        dimensoes_custom: Tupla (largura_m, altura_m) obrigatória quando preset_medida='personalizado'.
+        frame_size: Dimensões (largura_px, altura_px) do vídeo para escalar o fallback automático.
+
+    Returns:
+        Matriz numpy (3, 3) float64 que projeta pontos da imagem para coordenadas métricas (X, Y).
+    """
+    largura_m, altura_m = _resolver_dimensoes_reais(preset_medida, dimensoes_custom)
+
+    src_pts: Optional[np.ndarray] = None
+    if pontos_pixel is not None and len(pontos_pixel) == 4:
+        try:
+            candidatos = np.asarray(pontos_pixel, dtype=np.float32).reshape(4, 2)
+            if _quadrilatero_valido(candidatos):
+                # Reordena caso o quadrilátero tenha sido clicado fora de sequência horária
+                area_original = float(cv2.contourArea(candidatos))
+                area_hull = float(cv2.contourArea(cv2.convexHull(candidatos)))
+                if area_original < 0.90 * area_hull:
+                    candidatos = _ordenar_quatro_pontos_horario(candidatos)
+                src_pts = candidatos
+            else:
+                logger.warning(
+                    "Pontos de calibração degenerados ou colineares; ativando fallback automático."
+                )
+        except (TypeError, ValueError):
+            logger.warning("Formato inválido em pontos_pixel; ativando fallback automático.")
+    else:
+        logger.info(
+            "Menos de 4 pontos enviados (recebido=%s); ativando calibração fallback automática.",
+            0 if pontos_pixel is None else len(pontos_pixel),
+        )
+
+    if src_pts is None:
+        src_pts = _pontos_fallback_canonicos(frame_size=frame_size)
+
+    dst_pts = np.array(
+        [
+            [0.0, 0.0],
+            [largura_m, 0.0],
+            [largura_m, altura_m],
+            [0.0, altura_m],
+        ],
+        dtype=np.float32,
+    )
+
+    matriz_homografia = cv2.getPerspectiveTransform(src_pts, dst_pts)
+    if not np.isfinite(matriz_homografia).all() or abs(float(np.linalg.det(matriz_homografia))) < 1e-12:
+        logger.warning("Matriz de homografia instável; recalculando com pontos fallback canônicos.")
+        src_fallback = _pontos_fallback_canonicos(frame_size=frame_size)
+        matriz_homografia = cv2.getPerspectiveTransform(src_fallback, dst_pts)
+
+    return matriz_homografia.astype(np.float64)
+
+
+def converter_pixel_para_metros(
+    ponto_pixel: Sequence[float],
+    matriz_homografia: np.ndarray,
+) -> Tuple[float, float]:
+    """Converte um ponto (x_px, y_px) da base dos pés para coordenadas (X, Y) em metros."""
+    pts = np.array([[[float(ponto_pixel[0]), float(ponto_pixel[1])]]], dtype=np.float32)
+    projetado = cv2.perspectiveTransform(pts, matriz_homografia.astype(np.float64))
+    return float(projetado[0, 0, 0]), float(projetado[0, 0, 1])
+
+
+def _projetar_lote_para_metros(
+    pontos_px: np.ndarray,
+    matriz_homografia: np.ndarray,
+) -> np.ndarray:
+    """Projeta um array (N, 2) de coordenadas em pixel para (N, 2) em metros."""
+    if len(pontos_px) == 0:
+        return np.empty((0, 2), dtype=np.float64)
+    entrada = pontos_px.astype(np.float32).reshape(-1, 1, 2)
+    saida = cv2.perspectiveTransform(entrada, matriz_homografia.astype(np.float64))
+    return saida.reshape(-1, 2).astype(np.float64)
+
+
+class _CompensadorPanoramicoOpticalFlow:
+    """Compensa o movimento panorâmico de câmera (ex: Veo Cam) usando Sparse Optical Flow.
+
+    Estima a transformação afim rígida/parcial apenas em pontos estáticos de fundo
+    (mascarando as bounding boxes dos atletas), acumulando a matriz que traz cada frame
+    atual de volta ao sistema de coordenadas do frame 0 calibrado.
+    """
+
+    def __init__(self, largura_px: int, altura_px: int) -> None:
+        self.largura_px = largura_px
+        self.altura_px = altura_px
+        self.diag_px = float(np.hypot(largura_px, altura_px))
+        self.prev_gray: Optional[np.ndarray] = None
+        self.prev_pts: Optional[np.ndarray] = None
+        # Matriz acumulada que mapeia pixels do frame atual t -> frame de referência 0
+        self.c_t_para_ref: np.ndarray = np.eye(3, dtype=np.float64)
+        self._frames_desde_redeteccao: int = 0
+
+        self._lk_params: Dict[str, Any] = {
+            "winSize": (21, 21),
+            "maxLevel": 3,
+            "criteria": (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01),
+        }
+
+    def _criar_mascara_fundo(self, bboxes: Optional[np.ndarray]) -> np.ndarray:
+        """Cria máscara binária ignorando atletas em movimento e bordas extremas (placar/HUD)."""
+        mascara = np.full((self.altura_px, self.largura_px), 255, dtype=np.uint8)
+        margem_y = int(0.05 * self.altura_px)
+        mascara[:margem_y, :] = 0
+
+        if bboxes is not None and len(bboxes) > 0:
+            pad = 12
+            for box in bboxes:
+                x1 = max(0, int(box[0]) - pad)
+                y1 = max(0, int(box[1]) - pad)
+                x2 = min(self.largura_px, int(box[2]) + pad)
+                y2 = min(self.altura_px, int(box[3]) + pad)
+                mascara[y1:y2, x1:x2] = 0
+        return mascara
+
+    def _detectar_keypoints(self, gray: np.ndarray, bboxes: Optional[np.ndarray]) -> Optional[np.ndarray]:
+        mascara = self._criar_mascara_fundo(bboxes)
+        return cv2.goodFeaturesToTrack(
+            gray,
+            mask=mascara,
+            maxCorners=200,
+            qualityLevel=0.01,
+            minDistance=20,
+            blockSize=7,
+        )
+
+    def atualizar(self, frame_bgr: np.ndarray, bboxes_prev: Optional[np.ndarray] = None) -> np.ndarray:
+        """Atualiza a estimativa de câmera para o frame atual e retorna C_{0 <- t} (3x3)."""
+        curr_gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+
+        if self.prev_gray is None:
+            self.prev_gray = curr_gray
+            self.prev_pts = self._detectar_keypoints(curr_gray, bboxes_prev)
+            return self.c_t_para_ref
+
+        if self.prev_pts is None or len(self.prev_pts) < 40 or self._frames_desde_redeteccao >= 15:
+            self.prev_pts = self._detectar_keypoints(self.prev_gray, bboxes_prev)
+            self._frames_desde_redeteccao = 0
+
+        if self.prev_pts is not None and len(self.prev_pts) >= 12:
+            curr_pts, status, _ = cv2.calcOpticalFlowPyrLK(
+                self.prev_gray, curr_gray, self.prev_pts, None, **self._lk_params
+            )
+            if curr_pts is not None and status is not None:
+                validos = status.reshape(-1) == 1
+                pts_ant = self.prev_pts[validos].reshape(-1, 2)
+                pts_atu = curr_pts[validos].reshape(-1, 2)
+
+                if len(pts_ant) >= 12:
+                    deslocamento_mediano = float(np.median(np.linalg.norm(pts_atu - pts_ant, axis=1)))
+                    # Só aplica transformação quando há movimento real acima do ruído subpixel
+                    if deslocamento_mediano >= 0.25:
+                        affine, inliers = cv2.estimateAffinePartial2D(
+                            pts_ant,
+                            pts_atu,
+                            method=cv2.RANSAC,
+                            ransacReprojThreshold=3.0,
+                            maxIters=500,
+                            confidence=0.99,
+                        )
+                        if affine is not None and inliers is not None and int(inliers.sum()) >= 10:
+                            a, b, tx = float(affine[0, 0]), float(affine[0, 1]), float(affine[0, 2])
+                            escala = float(np.hypot(a, b))
+                            rot_deg = float(np.degrees(np.arctan2(b, a)))
+                            translacao = float(np.hypot(tx, float(affine[1, 2])))
+
+                            # Trava de estabilidade contra outliers em gramados homogêneos
+                            if (
+                                0.97 <= escala <= 1.03
+                                and abs(rot_deg) <= 3.5
+                                and translacao <= 0.15 * self.diag_px
+                            ):
+                                m_prev_para_curr = np.eye(3, dtype=np.float64)
+                                m_prev_para_curr[:2, :] = affine
+                                if abs(float(np.linalg.det(m_prev_para_curr))) > 1e-6:
+                                    m_curr_para_prev = np.linalg.inv(m_prev_para_curr)
+                                    self.c_t_para_ref = self.c_t_para_ref @ m_curr_para_prev
+                                    self.prev_pts = pts_atu.reshape(-1, 1, 2)
+
+        self.prev_gray = curr_gray
+        self._frames_desde_redeteccao += 1
+        return self.c_t_para_ref
+
+
+def _suavizar_serie_e_velocidades(
+    observacoes: List[Tuple[float, float, float, Tuple[float, float, float, float]]],
+    fps: float,
+) -> Dict[str, Any]:
+    """Suaviza trajetória em metros e calcula velocidades instantâneas (m/s e km/h) via Pandas."""
+    if not observacoes:
+        return {
+            "serie_temporal": [],
+            "velocidades_ms": [],
+            "velocidades_kmh": [],
+        }
+
+    df = pd.DataFrame(
+        {
+            "timestamp_seg": [obs[0] for obs in observacoes],
+            "x_raw": [obs[1] for obs in observacoes],
+            "y_raw": [obs[2] for obs in observacoes],
+            "bbox": [obs[3] for obs in observacoes],
+        }
+    ).sort_values("timestamp_seg", kind="mergesort")
+
+    # Remove eventuais timestamps duplicados mantendo a primeira ocorrência
+    df = df.drop_duplicates(subset=["timestamp_seg"], keep="first").reset_index(drop=True)
+
+    # Janela adaptativa ~0.25s para posição e ~0.35s para velocidade instantânea
+    janela_pos = max(3, int(round(fps * 0.25)))
+    if janela_pos % 2 == 0:
+        janela_pos += 1
+    janela_vel = max(3, int(round(fps * 0.35)))
+    if janela_vel % 2 == 0:
+        janela_vel += 1
+
+    # Dupla passagem leve de média móvel centrada para eliminar trepidação panorâmica residual
+    x_pass1 = df["x_raw"].rolling(window=janela_pos, center=True, min_periods=1).mean()
+    y_pass1 = df["y_raw"].rolling(window=janela_pos, center=True, min_periods=1).mean()
+    janela_refino = max(3, (janela_pos // 2) | 1)
+    df["x_metros"] = x_pass1.rolling(window=janela_refino, center=True, min_periods=1).mean()
+    df["y_metros"] = y_pass1.rolling(window=janela_refino, center=True, min_periods=1).mean()
+
+    dt = df["timestamp_seg"].diff().fillna(0.0)
+    dx = df["x_metros"].diff().fillna(0.0)
+    dy = df["y_metros"].diff().fillna(0.0)
+    dist = np.hypot(dx.to_numpy(dtype=np.float64), dy.to_numpy(dtype=np.float64))
+
+    vel_bruta_ms = np.zeros(len(df), dtype=np.float64)
+    dt_arr = dt.to_numpy(dtype=np.float64)
+    valido_dt = dt_arr > 1e-4
+    vel_bruta_ms[valido_dt] = dist[valido_dt] / dt_arr[valido_dt]
+    vel_bruta_ms = np.clip(vel_bruta_ms, 0.0, VELOCIDADE_MAX_FISIOLOGICA_MS)
+
+    vel_suave_ms = (
+        pd.Series(vel_bruta_ms)
+        .rolling(window=janela_vel, center=True, min_periods=1)
+        .mean()
+        .fillna(0.0)
+        .to_numpy(dtype=np.float64)
+    )
+    vel_suave_ms = np.clip(vel_suave_ms, 0.0, VELOCIDADE_MAX_FISIOLOGICA_MS)
+    vel_suave_kmh = np.clip(vel_suave_ms * 3.6, 0.0, TRAVA_VELOCIDADE_MAX_KMH)
+
+    serie_temporal: List[Tuple[float, float, float, Tuple[float, float, float, float]]] = []
+    for row in df.itertuples(index=False):
+        b = row.bbox
+        bbox_arred = (
+            round(float(b[0]), 2),
+            round(float(b[1]), 2),
+            round(float(b[2]), 2),
+            round(float(b[3]), 2),
+        )
+        serie_temporal.append(
+            (
+                round(float(row.timestamp_seg), 3),
+                round(float(row.x_metros), 3),
+                round(float(row.y_metros), 3),
+                bbox_arred,
+            )
+        )
+
+    return {
+        "serie_temporal": serie_temporal,
+        "velocidades_ms": [round(float(v), 3) for v in vel_suave_ms],
+        "velocidades_kmh": [round(float(v), 2) for v in vel_suave_kmh],
+    }
+
+
+def _criar_bytetrack(fps: float) -> sv.ByteTrack:
+    """Instancia sv.ByteTrack com buffer estendido para evitar troca de IDs em oclusões."""
+    fps_int = max(1, int(round(fps)))
+    lost_buffer = max(30, int(round(fps_int * 1.5)))
+    try:
+        return sv.ByteTrack(
+            track_activation_threshold=0.25,
+            lost_track_buffer=lost_buffer,
+            minimum_matching_threshold=0.80,
+            frame_rate=fps_int,
+        )
+    except TypeError:
+        try:
+            return sv.ByteTrack(frame_rate=fps_int)
+        except TypeError:
+            return sv.ByteTrack()
+
+
+def rastrear_atletas(
+    video_path: Union[str, Path],
+    matriz_homografia: Optional[np.ndarray],
+    conf_threshold: float = 0.30,
+    max_duracao_seg: float = MAX_DURACAO_VIDEO_SEG,
+    model_path: str = "yolo11n.pt",
+) -> Dict[int, Dict[str, Any]]:
+    """Detecta e rastreia atletas frame a frame usando YOLO11n + ByteTrack com Optical Flow.
+
+    Args:
+        video_path: Caminho do clipe de vídeo (máx. recomendado de 26 segundos).
+        matriz_homografia: Matriz 3x3 gerada por calcular_homografia (se None, usa fallback).
+        conf_threshold: Limiar mínimo de confiança do detector YOLO para classe 'person'.
+        max_duracao_seg: Duração máxima processada em segundos (padrão: 26.0s).
+        model_path: Caminho/nome do modelo Ultralytics (padrão: 'yolo11n.pt').
+
+    Returns:
+        Dicionário mapeando cada `tracker_id` (int) para:
+        {
+            "tracker_id": int,
+            "serie_temporal": [(timestamp_seg, x_metros, y_metros, bbox), ...],
+            "velocidades_ms": [float, ...],
+            "velocidades_kmh": [float, ...],
+        }
+    """
+    caminho = Path(video_path)
+    if not caminho.is_file():
+        raise FileNotFoundError(f"Arquivo de vídeo não encontrado: {caminho}")
+
+    cap = cv2.VideoCapture(str(caminho))
+    if not cap.isOpened():
+        raise RuntimeError(f"Não foi possível abrir o vídeo: {caminho}")
+
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS))
+        if not np.isfinite(fps) or fps <= 1.0 or fps > 240.0:
+            fps = 30.0
+
+        largura_px = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1920
+        altura_px = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 1080
+
+        if matriz_homografia is None:
+            h_base = calcular_homografia(
+                pontos_pixel=None,
+                preset_medida="grande_area",
+                frame_size=(largura_px, altura_px),
+            )
+        else:
+            h_base = np.asarray(matriz_homografia, dtype=np.float64)
+            if h_base.shape != (3, 3) or not np.isfinite(h_base).all():
+                raise ValueError("matriz_homografia deve ser uma matriz numpy 3x3 finita.")
+
+        modelo = YOLO(model_path)
+        tracker = _criar_bytetrack(fps)
+        compensador_camera = _CompensadorPanoramicoOpticalFlow(largura_px, altura_px)
+
+        observacoes_por_atleta: Dict[int, List[Tuple[float, float, float, Tuple[float, float, float, float]]]] = {}
+        bboxes_anteriores: Optional[np.ndarray] = None
+        frame_idx = 0
+
+        while True:
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                break
+
+            timestamp_seg = frame_idx / fps
+            if timestamp_seg > max_duracao_seg:
+                break
+
+            # Compensação de movimento panorâmico (C_{0 <- t})
+            c_t_para_ref = compensador_camera.atualizar(frame, bboxes_prev=bboxes_anteriores)
+            h_efetiva = h_base @ c_t_para_ref
+
+            # Detecção YOLO11n filtrada exclusivamente para classe 0 ('person')
+            resultados = modelo.predict(
+                frame,
+                classes=[0],
+                conf=conf_threshold,
+                verbose=False,
+            )
+            deteccoes = sv.Detections.from_ultralytics(resultados[0])
+            deteccoes_rastreadas = tracker.update_with_detections(deteccoes)
+
+            if len(deteccoes_rastreadas) > 0 and deteccoes_rastreadas.tracker_id is not None:
+                xyxy = deteccoes_rastreadas.xyxy
+                tracker_ids = deteccoes_rastreadas.tracker_id
+                bboxes_anteriores = xyxy
+
+                # Base dos pés de cada atleta: ponto médio horizontal em X e base inferior Y2
+                pontos_pes_px = np.column_stack(
+                    [
+                        (xyxy[:, 0] + xyxy[:, 2]) * 0.5,
+                        xyxy[:, 3],
+                    ]
+                )
+                pontos_metros = _projetar_lote_para_metros(pontos_pes_px, h_efetiva)
+
+                for i, tid_raw in enumerate(tracker_ids):
+                    if tid_raw is None:
+                        continue
+                    tid = int(tid_raw)
+                    x_m = float(pontos_metros[i, 0])
+                    y_m = float(pontos_metros[i, 1])
+                    if not (np.isfinite(x_m) and np.isfinite(y_m)):
+                        continue
+
+                    bbox = (
+                        float(xyxy[i, 0]),
+                        float(xyxy[i, 1]),
+                        float(xyxy[i, 2]),
+                        float(xyxy[i, 3]),
+                    )
+                    observacoes_por_atleta.setdefault(tid, []).append(
+                        (timestamp_seg, x_m, y_m, bbox)
+                    )
+            else:
+                bboxes_anteriores = None
+
+            frame_idx += 1
+
+    finally:
+        cap.release()
+
+    # Consolida séries temporais e velocidades instantâneas suavizadas
+    resultado_final: Dict[int, Dict[str, Any]] = {}
+    for tid, obs in sorted(observacoes_por_atleta.items()):
+        # Descarta ruídos isolados de 1 frame sem trajetória temporal
+        if len(obs) < 2:
+            continue
+        dados_suavizados = _suavizar_serie_e_velocidades(obs, fps=fps)
+        resultado_final[tid] = {
+            "tracker_id": tid,
+            **dados_suavizados,
+        }
+
+    return resultado_final

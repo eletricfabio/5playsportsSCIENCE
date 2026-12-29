@@ -1,0 +1,520 @@
+"""API FastAPI integrada para o sistema 5playsports SCIENCE.
+
+Passo 4 de 4:
+Orquestra `vision_tracker.py`, `kinematics_engine.py` e `video_renderer.py`,
+disponibilizando CORS liberado, arquivos estáticos em `/outputs` e os endpoints:
+- POST /api/analisar-video
+- PATCH /api/sessao/{sessao_id}/atletas
+- GET /api/sessao/{sessao_id}/exportar-csv
+- GET /health
+"""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+import json
+import logging
+import os
+import re
+import shutil
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Union
+
+import cv2
+from fastapi import BackgroundTasks, Body, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .kinematics_engine import (
+    COLUNAS_CSV,
+    gerar_csv,
+    processar_telemetria_atletas,
+)
+from .video_renderer import renderizar_video_anotado
+from .vision_tracker import (
+    PRESETS_MEDIDAS_CAMPO,
+    calcular_homografia,
+    rastrear_atletas,
+)
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("5playsports.api")
+
+# Diretórios base do back-end
+BASE_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = BASE_DIR / "data"
+UPLOADS_DIR = DATA_DIR / "uploads"
+OUTPUTS_DIR = DATA_DIR / "outputs"
+MODELS_DIR = BASE_DIR / "models"
+
+UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+MODELS_DIR.mkdir(parents=True, exist_ok=True)
+
+EXTENSOES_VIDEO_PERMITIDAS = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"}
+MAX_DURACAO_UPLOAD_SEG = 30.0
+MAX_IDADE_ARQUIVOS_SEG = 2 * 60 * 60  # 2 horas
+REGEX_SESSAO_ID = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
+
+# Armazenamento em memória apoiado por persistência local em JSON
+SESSOES_MEMORIA: Dict[str, Dict[str, Any]] = {}
+_ULTIMA_LIMPEZA_TS: float = 0.0
+
+
+def limpar_arquivos_temporarios_antigos(max_idade_seg: int = MAX_IDADE_ARQUIVOS_SEG) -> int:
+    """Remove arquivos com mais de 2 horas em data/uploads e data/outputs."""
+    agora = time.time()
+    removidos = 0
+    for diretorio in (UPLOADS_DIR, OUTPUTS_DIR):
+        if not diretorio.exists():
+            continue
+        for item in diretorio.iterdir():
+            if not item.is_file() or item.name == ".gitkeep":
+                continue
+            try:
+                idade = agora - item.stat().st_mtime
+                if idade > max_idade_seg:
+                    item.unlink(missing_ok=True)
+                    removidos += 1
+                    if item.name.endswith("_sessao.json"):
+                        sid = item.name.removesuffix("_sessao.json")
+                        SESSOES_MEMORIA.pop(sid, None)
+            except OSError:
+                logger.warning("Não foi possível remover arquivo temporário: %s", item)
+
+    if removidos > 0:
+        logger.info("Limpeza automática removeu %d arquivo(s) com mais de 2h.", removidos)
+    return removidos
+
+
+def _executar_limpeza_periodica() -> None:
+    """Evita varredura excessiva executando no máximo a cada 10 minutos."""
+    global _ULTIMA_LIMPEZA_TS
+    agora = time.time()
+    if agora - _ULTIMA_LIMPEZA_TS >= 600:
+        _ULTIMA_LIMPEZA_TS = agora
+        limpar_arquivos_temporarios_antigos()
+
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI):
+    limpar_arquivos_temporarios_antigos()
+    yield
+
+
+class AtletaAtualizacao(BaseModel):
+    """Payload de atualização de etiqueta ou visibilidade de um atleta na sessão."""
+
+    id: Optional[int] = Field(default=None, description="ID do tracker (alias principal)")
+    tracker_id: Optional[int] = Field(default=None, description="Alias alternativo de ID")
+    tag_atual: Optional[str] = Field(default=None, max_length=80)
+    Atleta: Optional[str] = Field(default=None, max_length=80)
+    visivel: Optional[bool] = Field(default=None)
+
+
+class AtletasPatchWrapper(BaseModel):
+    """Permite receber tanto uma lista direta quanto um objeto {atletas: [...]}."""
+
+    atletas: List[AtletaAtualizacao]
+
+
+app = FastAPI(
+    title="5playsports SCIENCE API",
+    description="API de Visão Computacional e Telemetria Física por Vídeo (YOLO11n + ByteTrack).",
+    version="1.0.0",
+    lifespan=_lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.mount("/outputs", StaticFiles(directory=str(OUTPUTS_DIR)), name="outputs")
+
+
+def _validar_sessao_id(sessao_id: str) -> str:
+    if not REGEX_SESSAO_ID.match(sessao_id):
+        raise HTTPException(status_code=400, detail="Identificador de sessão inválido.")
+    return sessao_id
+
+
+def _caminho_sessao_json(sessao_id: str) -> Path:
+    return OUTPUTS_DIR / f"{sessao_id}_sessao.json"
+
+
+def _salvar_sessao(sessao_id: str, estado: Dict[str, Any]) -> None:
+    SESSOES_MEMORIA[sessao_id] = estado
+    caminho_json = _caminho_sessao_json(sessao_id)
+    serializavel = {
+        **estado,
+        "dados_rastreamento": {
+            str(k): v for k, v in estado["dados_rastreamento"].items()
+        },
+        "nomes_customizados": {
+            str(k): v for k, v in estado["nomes_customizados"].items()
+        },
+        "ids_ocultos": sorted(int(tid) for tid in estado["ids_ocultos"]),
+    }
+    caminho_json.write_text(
+        json.dumps(serializavel, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def _carregar_sessao(sessao_id: str) -> Dict[str, Any]:
+    _validar_sessao_id(sessao_id)
+    if sessao_id in SESSOES_MEMORIA:
+        return SESSOES_MEMORIA[sessao_id]
+
+    caminho_json = _caminho_sessao_json(sessao_id)
+    if not caminho_json.is_file():
+        raise HTTPException(status_code=404, detail=f"Sessão '{sessao_id}' não encontrada.")
+
+    bruto = json.loads(caminho_json.read_text(encoding="utf-8"))
+    estado = {
+        **bruto,
+        "dados_rastreamento": {
+            int(k): v for k, v in bruto.get("dados_rastreamento", {}).items()
+        },
+        "nomes_customizados": {
+            int(k): str(v) for k, v in bruto.get("nomes_customizados", {}).items()
+        },
+        "ids_ocultos": [int(tid) for tid in bruto.get("ids_ocultos", [])],
+    }
+    SESSOES_MEMORIA[sessao_id] = estado
+    return estado
+
+
+def _parse_json_opcional(raw_value: Optional[str], nome_campo: str) -> Any:
+    if raw_value is None:
+        return None
+    texto = raw_value.strip()
+    if not texto or texto.lower() in ("null", "none", "undefined"):
+        return None
+    try:
+        return json.loads(texto)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Campo '{nome_campo}' deve ser um JSON válido: {exc.msg}",
+        ) from exc
+
+
+def _inspecionar_video(video_path: Path) -> Dict[str, Any]:
+    """Valida legibilidade, resolução e duração máxima de 30 segundos do clipe."""
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        cap.release()
+        raise HTTPException(status_code=400, detail="Não foi possível abrir o arquivo de vídeo enviado.")
+
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS))
+        if fps <= 1.0 or fps > 240.0:
+            fps = 30.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        largura = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1920
+        altura = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 1080
+        duracao_seg = (total_frames / fps) if total_frames > 0 else 0.0
+    finally:
+        cap.release()
+
+    if duracao_seg > MAX_DURACAO_UPLOAD_SEG + 0.5:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Vídeo excede o limite de {int(MAX_DURACAO_UPLOAD_SEG)}s (duração: {duracao_seg:.1f}s).",
+        )
+
+    return {
+        "fps": fps,
+        "largura": largura,
+        "altura": altura,
+        "duracao_seg": duracao_seg,
+    }
+
+
+def _resolver_caminho_modelo() -> str:
+    """Usa modelo local em backend/models/yolo11n.pt se presente, senão 'yolo11n.pt'."""
+    modelo_local = MODELS_DIR / "yolo11n.pt"
+    if modelo_local.is_file():
+        return str(modelo_local)
+    return "yolo11n.pt"
+
+
+def _montar_atletas_resposta(
+    estado: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Recalcula a tabela completa preservando IDs ocultos com visivel=False."""
+    dados_rastreamento: Dict[int, Dict[str, Any]] = estado["dados_rastreamento"]
+    nomes_customizados: Dict[int, str] = estado["nomes_customizados"]
+    ids_ocultos_set = {int(tid) for tid in estado["ids_ocultos"]}
+
+    # Calcula métricas para todos os atletas válidos (>= 3s), inclusive os ocultos na UI
+    # para que o usuário possa restaurá-los na interface a qualquer momento.
+    metricas_todos = processar_telemetria_atletas(
+        dados_rastreamento=dados_rastreamento,
+        data_sessao=estado["data"],
+        evento=estado["evento"],
+        nomes_customizados=nomes_customizados,
+        ids_removidos=None,
+        duracao_clipe_seg=estado.get("duracao_seg"),
+    )
+
+    atletas_payload: List[Dict[str, Any]] = []
+    for item in metricas_todos:
+        tid = int(item["tracker_id"])
+        visivel = tid not in ids_ocultos_set
+        tag_atual = item["Atleta"]
+        registro = {
+            "id": tid,
+            "tag_atual": tag_atual,
+            "visivel": visivel,
+            **{col: item[col] for col in COLUNAS_CSV},
+        }
+        atletas_payload.append(registro)
+
+    return atletas_payload
+
+
+def _re_renderizar_video_em_segundo_plano(sessao_id: str) -> None:
+    """Atualiza o vídeo anotado em disco com os novos nomes/IDs ocultos sem travar o PATCH."""
+    try:
+        estado = _carregar_sessao(sessao_id)
+        video_original = Path(estado["video_original_path"])
+        video_destino = Path(estado["video_anotado_path"])
+        video_temp = video_destino.with_name(f"{sessao_id}_anotado_tmp.mp4")
+
+        metricas_ativas = processar_telemetria_atletas(
+            dados_rastreamento=estado["dados_rastreamento"],
+            data_sessao=estado["data"],
+            evento=estado["evento"],
+            nomes_customizados=estado["nomes_customizados"],
+            ids_removidos=estado["ids_ocultos"],
+            duracao_clipe_seg=estado.get("duracao_seg"),
+        )
+
+        renderizar_video_anotado(
+            video_path=video_original,
+            dados_rastreamento=estado["dados_rastreamento"],
+            output_path=video_temp,
+            nomes_customizados=estado["nomes_customizados"],
+            ids_ocultos=estado["ids_ocultos"],
+            max_duracao_seg=MAX_DURACAO_UPLOAD_SEG,
+            metricas_cinematicas=metricas_ativas,
+        )
+        video_temp.replace(video_destino)
+    except Exception:
+        logger.exception("Falha ao re-renderizar vídeo anotado da sessão %s.", sessao_id)
+
+
+@app.get("/health")
+def health_check() -> Dict[str, Any]:
+    """Verificação simples de status do servidor FastAPI."""
+    return {
+        "status": "ok",
+        "service": "5playsports-science",
+        "sessoes_ativas": len(SESSOES_MEMORIA),
+    }
+
+
+@app.post("/api/analisar-video")
+async def analisar_video(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    evento: str = Form("Treino Tático Sub-20"),
+    data: str = Form(...),
+    preset_medida: str = Form("grande_area"),
+    pontos_pixel: Optional[str] = Form(None),
+    dimensoes_custom: Optional[str] = Form(None),
+) -> Dict[str, Any]:
+    """Executa o pipeline completo (homografia + tracking + cinemática + vídeo anotado)."""
+    background_tasks.add_task(_executar_limpeza_periodica)
+    nome_arquivo = Path(file.filename or "clipe.mp4").name
+    extensao = Path(nome_arquivo).suffix.lower() or ".mp4"
+    if extensao not in EXTENSOES_VIDEO_PERMITIDAS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Formato de vídeo não suportado: '{extensao}'.",
+        )
+
+    preset_norm = preset_medida.strip().lower().replace("-", "_")
+    if preset_norm not in PRESETS_MEDIDAS_CAMPO:
+        raise HTTPException(
+            status_code=422,
+            detail=f"preset_medida inválido. Use: {list(PRESETS_MEDIDAS_CAMPO.keys())}.",
+        )
+
+    pontos_parsed = _parse_json_opcional(pontos_pixel, "pontos_pixel")
+    dimensoes_parsed = _parse_json_opcional(dimensoes_custom, "dimensoes_custom")
+
+    sessao_id = uuid.uuid4().hex[:12]
+    caminho_upload = UPLOADS_DIR / f"{sessao_id}{extensao}"
+    caminho_video_anotado = OUTPUTS_DIR / f"{sessao_id}_anotado.mp4"
+
+    try:
+        with caminho_upload.open("wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+    finally:
+        await file.close()
+
+    try:
+        meta_video = _inspecionar_video(caminho_upload)
+
+        matriz_homografia = calcular_homografia(
+            pontos_pixel=pontos_parsed,
+            preset_medida=preset_norm,
+            dimensoes_custom=dimensoes_parsed,
+            frame_size=(meta_video["largura"], meta_video["altura"]),
+        )
+
+        dados_rastreamento = rastrear_atletas(
+            video_path=caminho_upload,
+            matriz_homografia=matriz_homografia,
+            max_duracao_seg=MAX_DURACAO_UPLOAD_SEG,
+            model_path=_resolver_caminho_modelo(),
+        )
+
+        duracao_efetiva = meta_video["duracao_seg"]
+        if duracao_efetiva <= 0 and dados_rastreamento:
+            duracao_efetiva = max(
+                d["serie_temporal"][-1][0]
+                for d in dados_rastreamento.values()
+                if d.get("serie_temporal")
+            )
+
+        metricas_iniciais = processar_telemetria_atletas(
+            dados_rastreamento=dados_rastreamento,
+            data_sessao=data,
+            evento=evento,
+            duracao_clipe_seg=duracao_efetiva,
+        )
+
+        renderizar_video_anotado(
+            video_path=caminho_upload,
+            dados_rastreamento=dados_rastreamento,
+            output_path=caminho_video_anotado,
+            max_duracao_seg=MAX_DURACAO_UPLOAD_SEG,
+            metricas_cinematicas=metricas_iniciais,
+        )
+    except HTTPException:
+        caminho_upload.unlink(missing_ok=True)
+        raise
+    except ValueError as exc:
+        caminho_upload.unlink(missing_ok=True)
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        caminho_upload.unlink(missing_ok=True)
+        logger.exception("Erro ao processar vídeo da sessão %s.", sessao_id)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Erro interno no processamento de visão computacional: {exc}",
+        ) from exc
+
+    estado_sessao: Dict[str, Any] = {
+        "sessao_id": sessao_id,
+        "evento": evento.strip(),
+        "data": data.strip(),
+        "preset_medida": preset_norm,
+        "duracao_seg": duracao_efetiva,
+        "video_original_path": str(caminho_upload),
+        "video_anotado_path": str(caminho_video_anotado),
+        "video_anotado_url": f"/outputs/{caminho_video_anotado.name}",
+        "dados_rastreamento": dados_rastreamento,
+        "nomes_customizados": {},
+        "ids_ocultos": [],
+    }
+    _salvar_sessao(sessao_id, estado_sessao)
+
+    atletas = _montar_atletas_resposta(estado_sessao)
+    return {
+        "sessao_id": sessao_id,
+        "video_anotado_url": estado_sessao["video_anotado_url"],
+        "atletas": atletas,
+    }
+
+
+@app.patch("/api/sessao/{sessao_id}/atletas")
+def atualizar_atletas_sessao(
+    sessao_id: str,
+    background_tasks: BackgroundTasks,
+    payload: Union[List[AtletaAtualizacao], AtletasPatchWrapper] = Body(...),
+) -> Dict[str, Any]:
+    """Renomeia tags e oculta/restaura IDs (ex: árbitro/treinador), retornando tabela recalculada."""
+    estado = _carregar_sessao(sessao_id)
+
+    itens = payload.atletas if isinstance(payload, AtletasPatchWrapper) else payload
+    nomes_customizados: Dict[int, str] = dict(estado.get("nomes_customizados", {}))
+    ids_ocultos_set = {int(tid) for tid in estado.get("ids_ocultos", [])}
+
+    for item in itens:
+        tid_raw = item.id if item.id is not None else item.tracker_id
+        if tid_raw is None:
+            continue
+        tid = int(tid_raw)
+
+        novo_nome = item.tag_atual if item.tag_atual is not None else item.Atleta
+        if novo_nome is not None:
+            nome_limpo = novo_nome.strip()
+            nome_padrao = f"Atleta #{str(tid).zfill(2)}"
+            if nome_limpo and nome_limpo.lower() != nome_padrao.lower():
+                nomes_customizados[tid] = nome_limpo
+            else:
+                nomes_customizados.pop(tid, None)
+
+        if item.visivel is not None:
+            if item.visivel:
+                ids_ocultos_set.discard(tid)
+            else:
+                ids_ocultos_set.add(tid)
+
+    estado["nomes_customizados"] = nomes_customizados
+    estado["ids_ocultos"] = sorted(ids_ocultos_set)
+    _salvar_sessao(sessao_id, estado)
+
+    if background_tasks is not None:
+        background_tasks.add_task(_re_renderizar_video_em_segundo_plano, sessao_id)
+
+    atletas = _montar_atletas_resposta(estado)
+    return {
+        "sessao_id": sessao_id,
+        "video_anotado_url": estado["video_anotado_url"],
+        "atletas": atletas,
+    }
+
+
+@app.get("/api/sessao/{sessao_id}/exportar-csv")
+def exportar_csv_sessao(sessao_id: str) -> FileResponse:
+    """Gera e retorna o arquivo .csv apenas com atletas visivel == True e 13 colunas exatas."""
+    estado = _carregar_sessao(sessao_id)
+
+    atletas_ativos = processar_telemetria_atletas(
+        dados_rastreamento=estado["dados_rastreamento"],
+        data_sessao=estado["data"],
+        evento=estado["evento"],
+        nomes_customizados=estado["nomes_customizados"],
+        ids_removidos=estado["ids_ocultos"],
+        duracao_clipe_seg=estado.get("duracao_seg"),
+    )
+
+    caminho_csv = OUTPUTS_DIR / f"5playsports_science_{sessao_id}.csv"
+    gerar_csv(atletas_ativos=atletas_ativos, output_path=caminho_csv)
+
+    return FileResponse(
+        path=str(caminho_csv),
+        media_type="text/csv",
+        filename=f"5playsports_science_{estado['data']}_{sessao_id}.csv",
+    )
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    porta = int(os.environ.get("PORT", "7860"))
+    uvicorn.run("app.main:app", host="0.0.0.0", port=porta)
