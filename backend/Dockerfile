@@ -1,11 +1,40 @@
+# Stage 1: Exporta YOLO11n para ONNX no build (evita carregar PyTorch em runtime)
+FROM python:3.11-slim AS model-exporter
+
+ARG YOLO_EXPORT_IMGSZ=480
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    YOLO_CONFIG_DIR=/tmp/Ultralytics \
+    YOLO_VERBOSE=False
+
+WORKDIR /export
+
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \
+    torch torchvision \
+    && pip install --no-cache-dir "ultralytics>=8.3.0,<9.0.0" "onnx>=1.16.0,<2.0.0"
+
+RUN python -c "from ultralytics import YOLO; import shutil, pathlib; m = YOLO('yolo11n.pt'); exported = pathlib.Path(m.export(format='onnx', imgsz=${YOLO_EXPORT_IMGSZ}, dynamic=False, simplify=False)); shutil.move(str(exported), '/export/yolo11n.onnx')"
+
+# Stage 2: Runtime ultraleve (sem PyTorch, sem Torchvision, sem Ultralytics)
 FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    YOLO_CONFIG_DIR=/tmp/Ultralytics
+    OMP_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1 \
+    NUMEXPR_NUM_THREADS=1 \
+    OPENCV_LOG_LEVEL=ERROR \
+    YOLO_VERBOSE=False \
+    ULTRALYTICS_SETTINGS=False \
+    YOLO_CONFIG_DIR=/tmp/Ultralytics \
+    YOLO_BACKEND=onnx \
+    ONNX_MODEL_PATH=/app/models/yolo11n.onnx
 
-# Dependências do sistema para OpenCV headless, FFmpeg (H.264) e PyTorch CPU
+# Dependências do sistema para OpenCV headless, FFmpeg (H.264) e ONNX Runtime CPU
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     libglib2.0-0 \
@@ -15,20 +44,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Instala PyTorch/Torchvision otimizados para CPU antes do Ultralytics para evitar pacotes CUDA
-RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \
-    torch torchvision
+COPY requirements-runtime.txt .
+RUN pip install --no-cache-dir -r requirements-runtime.txt
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-
-# Cria diretórios de dados e modelos com permissão aberta para execução no Hugging Face Spaces
 RUN mkdir -p /app/data/uploads /app/data/outputs /app/models \
     && chmod -R 777 /app/data /app/models
 
-# Pré-baixa o peso yolo11n.pt durante o build para inicialização instantânea em produção
-RUN python -c "from ultralytics import YOLO; import shutil, pathlib; m = YOLO('yolo11n.pt'); src = pathlib.Path('yolo11n.pt'); dst = pathlib.Path('/app/models/yolo11n.pt'); shutil.move(str(src), str(dst)) if src.exists() else None" \
-    && chmod -R 777 /app/models
+COPY --from=model-exporter /export/yolo11n.onnx /app/models/yolo11n.onnx
+RUN chmod 644 /app/models/yolo11n.onnx
 
 COPY app ./app
 

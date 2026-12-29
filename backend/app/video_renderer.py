@@ -271,18 +271,33 @@ def _converter_para_h264_web(temp_mp4: Path, destino_mp4: Path) -> None:
         "+faststart",
         str(destino_mp4),
     ]
-    resultado = subprocess.run(
-        comando,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    if resultado.returncode != 0:
-        raise RuntimeError(
-            f"Falha ao converter vídeo com FFmpeg (código {resultado.returncode}): "
-            f"{resultado.stderr[-400:]}"
+    proc: Optional[subprocess.Popen[str]] = None
+    try:
+        proc = subprocess.Popen(
+            comando,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
         )
+        _, stderr = proc.communicate(timeout=120)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Falha ao converter vídeo com FFmpeg (código {proc.returncode}): "
+                f"{(stderr or '')[-400:]}"
+            )
+    except subprocess.TimeoutExpired as exc:
+        if proc is not None:
+            proc.kill()
+            proc.wait(timeout=5)
+        raise RuntimeError("Timeout na conversão FFmpeg H.264 (120s).") from exc
+    finally:
+        if proc is not None:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stderr is not None:
+                proc.stderr.close()
+        gc.collect()
 
 
 def _criar_anotadores_supervision() -> Tuple[Any, Any, Any]:
@@ -374,6 +389,12 @@ def renderizar_video_anotado(
     }
 
     temp_mp4 = destino.with_name(f"{destino.stem}_cv2_tmp.mp4")
+
+    try:
+        cv2.setNumThreads(1)
+        cv2.ocl.setUseOpenCL(False)
+    except Exception:
+        pass
 
     cap = cv2.VideoCapture(str(caminho_entrada))
     if not cap.isOpened():

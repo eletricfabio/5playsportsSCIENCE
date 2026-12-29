@@ -14,8 +14,9 @@ import contextlib
 import gc
 import logging
 import os
+import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import cv2
 import numpy as np
@@ -414,10 +415,171 @@ def _suavizar_serie_e_velocidades(
 
 
 _MODELO_CACHE: Dict[str, Any] = {}
+_ONNX_CACHE: Dict[str, "_DetectorYoloOnnx"] = {}
+_MODELS_DIR_DEFAULT = Path(__file__).resolve().parent.parent / "models"
+
+
+def _baixar_arquivo_streaming(url: str, destino: Path, chunk_bytes: int = 256 * 1024) -> Path:
+    """Baixa o modelo ONNX em streaming para disco sem carregar o arquivo inteiro na RAM."""
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = destino.with_suffix(f"{destino.suffix}.tmp")
+    logger.info("Baixando modelo ONNX de %s para %s...", url, destino)
+    try:
+        with urllib.request.urlopen(url, timeout=60) as resp, tmp_path.open("wb") as out:
+            while True:
+                chunk = resp.read(chunk_bytes)
+                if not chunk:
+                    break
+                out.write(chunk)
+        tmp_path.replace(destino)
+        return destino
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _resolver_onnx_path(model_path: str) -> Optional[Path]:
+    """Localiza o arquivo .onnx local (ou baixa via YOLO_ONNX_URL) sem carregar PyTorch."""
+    env_onnx = (os.environ.get("ONNX_MODEL_PATH") or "").strip()
+    if env_onnx:
+        p = Path(env_onnx)
+        if p.is_file():
+            return p
+
+    candidato = Path(model_path)
+    if candidato.suffix.lower() == ".onnx" and candidato.is_file():
+        return candidato
+
+    irmao_onnx = candidato.with_suffix(".onnx")
+    if irmao_onnx.is_file():
+        return irmao_onnx
+
+    padrao_local = _MODELS_DIR_DEFAULT / "yolo11n.onnx"
+    if padrao_local.is_file():
+        return padrao_local
+
+    onnx_url = (os.environ.get("YOLO_ONNX_URL") or "").strip()
+    if onnx_url:
+        try:
+            return _baixar_arquivo_streaming(onnx_url, padrao_local)
+        except Exception as exc:
+            logger.warning("Falha ao baixar YOLO_ONNX_URL (%s): %s", onnx_url, exc)
+
+    return None
+
+
+class _DetectorYoloOnnx:
+    """Inferência YOLO11n via ONNX Runtime (CPU) com consumo mínimo de RAM e sem PyTorch."""
+
+    def __init__(self, onnx_path: Path, fallback_imgsz: int = 480) -> None:
+        import onnxruntime as ort
+
+        sess_opts = ort.SessionOptions()
+        sess_opts.intra_op_num_threads = 1
+        sess_opts.inter_op_num_threads = 1
+        sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+        sess_opts.enable_mem_pattern = False
+        sess_opts.enable_cpu_mem_arena = False
+
+        self.session = ort.InferenceSession(
+            str(onnx_path),
+            sess_options=sess_opts,
+            providers=["CPUExecutionProvider"],
+        )
+        inp = self.session.get_inputs()[0]
+        self.input_name = inp.name
+        shape = inp.shape
+        self.in_h = int(shape[2]) if len(shape) >= 4 and isinstance(shape[2], int) else fallback_imgsz
+        self.in_w = int(shape[3]) if len(shape) >= 4 and isinstance(shape[3], int) else fallback_imgsz
+        logger.info(
+            "ONNX Runtime inicializado: %s (entrada %dx%d, sem PyTorch).",
+            onnx_path.name,
+            self.in_w,
+            self.in_h,
+        )
+
+    def detectar_pessoas(
+        self,
+        frame_bgr: np.ndarray,
+        conf_threshold: float = 0.30,
+        iou_threshold: float = 0.45,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Retorna (xyxy float32 [M,4], confs float32 [M]) da classe 0 ('person') no frame."""
+        orig_h, orig_w = frame_bgr.shape[:2]
+        ratio = min(float(self.in_w) / float(max(orig_w, 1)), float(self.in_h) / float(max(orig_h, 1)))
+        new_w = max(1, int(round(orig_w * ratio)))
+        new_h = max(1, int(round(orig_h * ratio)))
+        left = int(round((self.in_w - new_w) * 0.5 - 0.1))
+        top = int(round((self.in_h - new_h) * 0.5 - 0.1))
+
+        canvas = np.full((self.in_h, self.in_w, 3), 114, dtype=np.uint8)
+        resized = cv2.resize(frame_bgr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        canvas[top : top + new_h, left : left + new_w] = resized
+        del resized
+
+        rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
+        del canvas
+        blob = np.transpose(rgb, (2, 0, 1))[np.newaxis, ...].astype(np.float32) * (1.0 / 255.0)
+        del rgb
+
+        outputs = self.session.run(None, {self.input_name: blob})
+        del blob
+        preds = outputs[0][0]
+        del outputs
+
+        if preds.ndim != 2 or preds.size == 0:
+            return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32)
+        if preds.shape[0] < preds.shape[1]:
+            preds = preds.T
+
+        # YOLO11: colunas [cx, cy, w, h, score_classe_0 ('person'), ...]
+        scores = preds[:, 4]
+        mask = scores >= conf_threshold
+        if not np.any(mask):
+            del preds
+            return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32)
+
+        filt = preds[mask]
+        confs = scores[mask].astype(np.float32)
+        del preds
+
+        cx, cy, bw, bh = filt[:, 0], filt[:, 1], filt[:, 2], filt[:, 3]
+        del filt
+
+        inv_ratio = 1.0 / ratio
+        x1 = np.clip((cx - bw * 0.5 - left) * inv_ratio, 0.0, float(orig_w))
+        y1 = np.clip((cy - bh * 0.5 - top) * inv_ratio, 0.0, float(orig_h))
+        x2 = np.clip((cx + bw * 0.5 - left) * inv_ratio, 0.0, float(orig_w))
+        y2 = np.clip((cy + bh * 0.5 - top) * inv_ratio, 0.0, float(orig_h))
+
+        w_box = np.maximum(0.0, x2 - x1)
+        h_box = np.maximum(0.0, y2 - y1)
+        boxes_xywh = np.stack([x1, y1, w_box, h_box], axis=1).tolist()
+        indices = cv2.dnn.NMSBoxes(
+            boxes_xywh,
+            confs.tolist(),
+            float(conf_threshold),
+            float(iou_threshold),
+        )
+        if len(indices) == 0:
+            return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32)
+
+        idx = np.asarray(indices).reshape(-1)
+        xyxy = np.stack([x1[idx], y1[idx], x2[idx], y2[idx]], axis=1).astype(np.float32)
+        return xyxy, confs[idx]
+
+
+def _obter_detector_onnx(onnx_path: Path, fallback_imgsz: int = 480) -> _DetectorYoloOnnx:
+    """Reaproveita a sessão ONNX Runtime em memória para evitar recarga e picos de RAM."""
+    chave = str(onnx_path.resolve())
+    if chave not in _ONNX_CACHE:
+        _ONNX_CACHE[chave] = _DetectorYoloOnnx(onnx_path, fallback_imgsz=fallback_imgsz)
+    return _ONNX_CACHE[chave]
 
 
 def _obter_modelo_yolo(model_path: str) -> Any:
-    """Reaproveita o modelo YOLO em memória com lazy import para reduzir RAM no boot."""
+    """Reaproveita o modelo Ultralytics em memória (fallback caso ONNX não esteja disponível)."""
     chave = str(model_path)
     if chave not in _MODELO_CACHE:
         try:
@@ -458,17 +620,19 @@ def rastrear_atletas(
     model_path: str = "yolo11n.pt",
     frame_stride: Optional[int] = None,
     imgsz: Optional[int] = None,
+    on_model_loaded: Optional[Callable[[str], None]] = None,
 ) -> Dict[int, Dict[str, Any]]:
-    """Detecta e rastreia atletas frame a frame usando YOLO11n + ByteTrack com Optical Flow.
+    """Detecta e rastreia atletas frame a frame usando YOLO11n (ONNX Runtime CPU ou Ultralytics) + ByteTrack.
 
     Args:
         video_path: Caminho do clipe de vídeo (máx. recomendado de 26 segundos).
         matriz_homografia: Matriz 3x3 gerada por calcular_homografia (se None, usa fallback).
         conf_threshold: Limiar mínimo de confiança do detector YOLO para classe 'person'.
         max_duracao_seg: Duração máxima processada em segundos (padrão: 26.0s).
-        model_path: Caminho/nome do modelo Ultralytics (padrão: 'yolo11n.pt').
+        model_path: Caminho/nome do modelo (preferencialmente `.onnx`, fallback `yolo11n.pt`).
         frame_stride: Intervalo entre frames processados (None/0 = automático: 2 em >=24fps).
-        imgsz: Dimensão de inferência do YOLO (padrão: 640, configurável via YOLO_IMGSZ).
+        imgsz: Dimensão de inferência (padrão: 640, configurável via YOLO_IMGSZ).
+        on_model_loaded: Callback opcional invocado logo após carregar o detector (ex.: log de RAM).
 
     Returns:
         Dicionário mapeando cada `tracker_id` (int) para:
@@ -479,14 +643,19 @@ def rastrear_atletas(
             "velocidades_kmh": [float, ...],
         }
     """
+    try:
+        cv2.setNumThreads(1)
+        cv2.ocl.setUseOpenCL(False)
+    except Exception:
+        pass
+
     import supervision as sv
 
-    try:
-        import torch
-
-        inference_ctx = torch.inference_mode()
-    except Exception:
-        inference_ctx = contextlib.nullcontext()
+    backend_pref = (os.environ.get("YOLO_BACKEND") or "auto").strip().lower()
+    onnx_detector: Optional[_DetectorYoloOnnx] = None
+    modelo: Any = None
+    inference_ctx: Any = contextlib.nullcontext()
+    backend_ativo = "ultralytics"
 
     caminho = Path(video_path)
     if not caminho.is_file():
@@ -509,7 +678,7 @@ def rastrear_atletas(
             stride = max(1, int(frame_stride))
 
         if imgsz is None:
-            env_imgsz = int(os.environ.get("YOLO_IMGSZ", "640") or "640")
+            env_imgsz = int(os.environ.get("YOLO_IMGSZ", "480") or "480")
             yolo_imgsz = max(320, min(640, env_imgsz))
         else:
             yolo_imgsz = max(320, min(640, int(imgsz)))
@@ -517,7 +686,7 @@ def rastrear_atletas(
         largura_px = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1920
         altura_px = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 1080
 
-        # Reduz frame enviado ao YOLO (máx. 960px, configurável via MAX_DET_WIDTH)
+        # Reduz frame enviado ao detector (máx. 960px, configurável via MAX_DET_WIDTH)
         max_det_width = max(480, int(os.environ.get("MAX_DET_WIDTH", "960") or "960"))
         det_scale = min(1.0, float(max_det_width) / float(max(largura_px, 1)))
         det_w = max(1, int(round(largura_px * det_scale)))
@@ -536,8 +705,45 @@ def rastrear_atletas(
                 raise ValueError("matriz_homografia deve ser uma matriz numpy 3x3 finita.")
 
         fps_efetivo = fps / float(stride)
-        modelo = _obter_modelo_yolo(model_path)
+
+        # Seleciona ONNX Runtime CPU (sem importar torch/ultralytics) quando disponível
+        if backend_pref in ("auto", "onnx"):
+            onnx_path = _resolver_onnx_path(model_path)
+            if onnx_path is not None:
+                try:
+                    onnx_detector = _obter_detector_onnx(onnx_path, fallback_imgsz=yolo_imgsz)
+                    backend_ativo = f"onnx:{onnx_path.name}"
+                except Exception as exc:
+                    if backend_pref == "onnx":
+                        raise RuntimeError(
+                            f"Falha ao carregar modelo ONNX ({onnx_path}): {exc}"
+                        ) from exc
+                    logger.warning("Fallback para Ultralytics após erro no ONNX Runtime: %s", exc)
+            elif backend_pref == "onnx":
+                raise RuntimeError(
+                    "YOLO_BACKEND=onnx definido, mas nenhum arquivo .onnx foi encontrado "
+                    "(verifique ONNX_MODEL_PATH ou YOLO_ONNX_URL)."
+                )
+
+        if onnx_detector is None:
+            try:
+                import torch
+
+                inference_ctx = torch.inference_mode()
+            except Exception:
+                inference_ctx = contextlib.nullcontext()
+            modelo = _obter_modelo_yolo(model_path)
+            backend_ativo = "ultralytics"
+
+        if on_model_loaded is not None:
+            on_model_loaded(backend_ativo)
+
         usar_sv_bytetrack = hasattr(sv, "ByteTrack")
+        if onnx_detector is not None and not usar_sv_bytetrack:
+            raise RuntimeError(
+                f"supervision {getattr(sv, '__version__', '?')} não expõe sv.ByteTrack "
+                "necessário para o backend ONNX. Fixe supervision>=0.25.0,<0.27.0."
+            )
         tracker = _criar_bytetrack(sv, fps_efetivo) if usar_sv_bytetrack else None
         if not usar_sv_bytetrack:
             logger.warning(
@@ -576,8 +782,24 @@ def rastrear_atletas(
                 else:
                     frame_det = frame
 
-                # Detecção YOLO11n filtrada exclusivamente para classe 0 ('person')
-                if usar_sv_bytetrack and tracker is not None:
+                resultados: Any = None
+                if onnx_detector is not None:
+                    xyxy_det, confs_det = onnx_detector.detectar_pessoas(
+                        frame_det,
+                        conf_threshold=conf_threshold,
+                    )
+                    if len(xyxy_det) > 0:
+                        deteccoes = sv.Detections(
+                            xyxy=xyxy_det,
+                            confidence=confs_det,
+                            class_id=np.zeros(len(xyxy_det), dtype=int),
+                        )
+                    else:
+                        deteccoes = sv.Detections.empty()
+                    del xyxy_det, confs_det
+                    deteccoes_rastreadas = tracker.update_with_detections(deteccoes)
+                    del deteccoes
+                elif usar_sv_bytetrack and tracker is not None:
                     resultados = modelo.predict(
                         frame_det,
                         classes=[0],
@@ -602,12 +824,12 @@ def rastrear_atletas(
 
                 if len(deteccoes_rastreadas) > 0 and deteccoes_rastreadas.tracker_id is not None:
                     xyxy = (
-                        deteccoes_rastreadas.xyxy * inv_det_scale
+                        (deteccoes_rastreadas.xyxy * inv_det_scale).astype(np.float32, copy=False)
                         if det_scale < 1.0
                         else deteccoes_rastreadas.xyxy
                     )
                     tracker_ids = deteccoes_rastreadas.tracker_id
-                    bboxes_anteriores = xyxy
+                    bboxes_anteriores = xyxy.copy()
 
                     # Base dos pés de cada atleta: ponto médio horizontal em X e base inferior Y2
                     pontos_pes_px = np.column_stack(
@@ -636,16 +858,19 @@ def rastrear_atletas(
                         observacoes_por_atleta.setdefault(tid, []).append(
                             (timestamp_seg, x_m, y_m, bbox)
                         )
+                    del xyxy, pontos_pes_px, pontos_metros
                 else:
                     bboxes_anteriores = None
 
-                # Libera referências frame a frame sem acumular imagens em memória
+                # Libera referências frame a frame sem acumular imagens ou tensores em memória
                 if frame_det is not frame:
                     del frame_det
-                del frame, resultados, deteccoes_rastreadas
+                del frame, deteccoes_rastreadas
+                if resultados is not None:
+                    del resultados
 
                 frames_processados += 1
-                if frames_processados % 60 == 0:
+                if frames_processados % 45 == 0:
                     gc.collect()
 
                 frame_idx += 1

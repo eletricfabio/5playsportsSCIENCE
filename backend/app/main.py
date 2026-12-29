@@ -25,14 +25,22 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-# Reduz consumo de memória em contêineres pequenos (ex.: Render 512 MB)
+# Reduz consumo de memória e desativa telemetria/buffers extras em contêineres pequenos (ex.: Render 512 MB)
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
+os.environ.setdefault("YOLO_VERBOSE", "False")
+os.environ.setdefault("ULTRALYTICS_SETTINGS", "False")
 os.environ.setdefault("YOLO_CONFIG_DIR", "/tmp/Ultralytics")
 
 import cv2
+try:
+    cv2.setNumThreads(1)
+    cv2.ocl.setUseOpenCL(False)
+except Exception:
+    pass
 from fastapi import BackgroundTasks, Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -53,6 +61,30 @@ from .vision_tracker import (
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("5playsports.api")
+
+
+def _obter_ram_mb() -> float:
+    """Lê VmRSS atual via /proc/self/status (Linux) ou pico via resource.getrusage."""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as status_file:
+            for linha in status_file:
+                if linha.startswith("VmRSS:"):
+                    kb = float(linha.split()[1])
+                    return kb / 1024.0
+    except OSError:
+        pass
+    try:
+        import resource
+
+        return float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) / 1024.0
+    except Exception:
+        return -1.0
+
+
+def _log_uso_ram(sessao_id: str, etapa: str) -> None:
+    ram_mb = _obter_ram_mb()
+    if ram_mb >= 0:
+        logger.info("[RAM] sessao=%s etapa=%s VmRSS=%.1f MB", sessao_id, etapa, ram_mb)
 
 # Diretórios base do back-end
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -254,7 +286,13 @@ def _inspecionar_video(video_path: Path) -> Dict[str, Any]:
 
 
 def _resolver_caminho_modelo() -> str:
-    """Usa modelo local em backend/models/yolo11n.pt se presente, senão 'yolo11n.pt'."""
+    """Prefere modelo ONNX (ONNX_MODEL_PATH ou backend/models/yolo11n.onnx), senão .pt local."""
+    env_onnx = (os.environ.get("ONNX_MODEL_PATH") or "").strip()
+    if env_onnx and Path(env_onnx).is_file():
+        return env_onnx
+    onnx_local = MODELS_DIR / "yolo11n.onnx"
+    if onnx_local.is_file():
+        return str(onnx_local)
     modelo_local = MODELS_DIR / "yolo11n.pt"
     if modelo_local.is_file():
         return str(modelo_local)
@@ -341,6 +379,7 @@ def health_check() -> Dict[str, Any]:
 
 
 def _executar_pipeline_analise(
+    sessao_id: str,
     caminho_upload: Path,
     caminho_video_anotado: Path,
     pontos_parsed: Any,
@@ -364,8 +403,10 @@ def _executar_pipeline_analise(
         matriz_homografia=matriz_homografia,
         max_duracao_seg=MAX_DURACAO_UPLOAD_SEG,
         model_path=_resolver_caminho_modelo(),
+        on_model_loaded=lambda backend: _log_uso_ram(sessao_id, f"apos_carregar_modelo({backend})"),
     )
     gc.collect()
+    _log_uso_ram(sessao_id, "apos_rastreamento")
 
     duracao_efetiva = meta_video["duracao_seg"]
     if duracao_efetiva <= 0 and dados_rastreamento:
@@ -390,6 +431,7 @@ def _executar_pipeline_analise(
         metricas_cinematicas=metricas_iniciais,
     )
     gc.collect()
+    _log_uso_ram(sessao_id, "apos_renderizacao")
 
     return duracao_efetiva, dados_rastreamento
 
@@ -438,6 +480,7 @@ async def analisar_video(
     caminho_video_anotado = OUTPUTS_DIR / f"{sessao_id}_anotado.mp4"
 
     try:
+        _log_uso_ram(sessao_id, "antes_upload")
         # Grava o upload em disco em streaming (blocos de 256 KB), sem carregar o arquivo inteiro na RAM
         try:
             with caminho_upload.open("wb") as buffer:
@@ -448,10 +491,12 @@ async def analisar_video(
                     buffer.write(chunk)
         finally:
             await file.close()
+        _log_uso_ram(sessao_id, "apos_upload")
 
         # Executa o processamento pesado em thread separada para manter /health responsivo
         duracao_efetiva, dados_rastreamento = await asyncio.to_thread(
             _executar_pipeline_analise,
+            sessao_id,
             caminho_upload,
             caminho_video_anotado,
             pontos_parsed,
@@ -476,6 +521,7 @@ async def analisar_video(
     finally:
         PROCESSAMENTO_LOCK.release()
         gc.collect()
+        _log_uso_ram(sessao_id, "final_requisicao")
 
     estado_sessao: Dict[str, Any] = {
         "sessao_id": sessao_id,
