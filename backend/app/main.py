@@ -367,24 +367,66 @@ def _resolver_caminho_modelo() -> str:
     return "yolo11n.pt"
 
 
+def _aplicar_customizacoes_metricas(
+    metricas_base: List[Dict[str, Any]],
+    nomes_customizados: Dict[int, str],
+    ids_ocultos_set: set[int],
+    filtrar_ocultos: bool = False,
+) -> List[Dict[str, Any]]:
+    """Aplica nomes customizados e filtro de ocultos sobre o cache cinemático sem recalcular física."""
+    resultado: List[Dict[str, Any]] = []
+    for base in metricas_base:
+        tid = int(base["tracker_id"])
+        if filtrar_ocultos and tid in ids_ocultos_set:
+            continue
+        item = dict(base)
+        nome_limpo = (nomes_customizados.get(tid) or "").strip()
+        item["Atleta"] = nome_limpo if nome_limpo else f"Atleta #{str(tid).zfill(2)}"
+        resultado.append(item)
+    return resultado
+
+
+def _obter_metricas_sessao(
+    estado: Dict[str, Any],
+    filtrar_ocultos: bool = False,
+) -> List[Dict[str, Any]]:
+    """Retorna métricas da sessão reutilizando `metricas_cache` (calcula no máximo 1x por sessão)."""
+    metricas_base = estado.get("metricas_cache")
+    if not isinstance(metricas_base, list):
+        metricas_base = processar_telemetria_atletas(
+            dados_rastreamento=estado["dados_rastreamento"],
+            data_sessao=estado["data"],
+            evento=estado["evento"],
+            nomes_customizados=None,
+            ids_removidos=None,
+            duracao_clipe_seg=estado.get("duracao_seg"),
+        )
+        estado["metricas_cache"] = metricas_base
+        sid = estado.get("sessao_id")
+        if sid and sid in SESSOES_MEMORIA:
+            SESSOES_MEMORIA[sid]["metricas_cache"] = metricas_base
+        if sid:
+            try:
+                _salvar_sessao(str(sid), estado)
+            except OSError:
+                logger.warning("Não foi possível persistir metricas_cache da sessão %s.", sid)
+
+    nomes_customizados: Dict[int, str] = estado.get("nomes_customizados", {})
+    ids_ocultos_set = {int(tid) for tid in estado.get("ids_ocultos", [])}
+    return _aplicar_customizacoes_metricas(
+        metricas_base=metricas_base,
+        nomes_customizados=nomes_customizados,
+        ids_ocultos_set=ids_ocultos_set,
+        filtrar_ocultos=filtrar_ocultos,
+    )
+
+
 def _montar_atletas_resposta(
     estado: Dict[str, Any],
 ) -> List[Dict[str, Any]]:
-    """Recalcula a tabela completa preservando IDs ocultos com visivel=False."""
-    dados_rastreamento: Dict[int, Dict[str, Any]] = estado["dados_rastreamento"]
-    nomes_customizados: Dict[int, str] = estado["nomes_customizados"]
+    """Monta a tabela completa a partir do cache cinemático preservando IDs ocultos com visivel=False."""
     ids_ocultos_set = {int(tid) for tid in estado["ids_ocultos"]}
-
-    # Calcula métricas para todos os atletas válidos (>= 3s), inclusive os ocultos na UI
-    # para que o usuário possa restaurá-los na interface a qualquer momento.
-    metricas_todos = processar_telemetria_atletas(
-        dados_rastreamento=dados_rastreamento,
-        data_sessao=estado["data"],
-        evento=estado["evento"],
-        nomes_customizados=nomes_customizados,
-        ids_removidos=None,
-        duracao_clipe_seg=estado.get("duracao_seg"),
-    )
+    metricas_todos = _obter_metricas_sessao(estado, filtrar_ocultos=False)
 
     atletas_payload: List[Dict[str, Any]] = []
     for item in metricas_todos:
@@ -411,14 +453,7 @@ def _re_renderizar_video_em_segundo_plano(sessao_id: str) -> None:
             video_destino = Path(estado["video_anotado_path"])
             video_temp = video_destino.with_name(f"{sessao_id}_anotado_tmp.mp4")
 
-            metricas_ativas = processar_telemetria_atletas(
-                dados_rastreamento=estado["dados_rastreamento"],
-                data_sessao=estado["data"],
-                evento=estado["evento"],
-                nomes_customizados=estado["nomes_customizados"],
-                ids_removidos=estado["ids_ocultos"],
-                duracao_clipe_seg=estado.get("duracao_seg"),
-            )
+            metricas_ativas = _obter_metricas_sessao(estado, filtrar_ocultos=True)
 
             renderizar_video_anotado(
                 video_path=video_original,
@@ -446,6 +481,47 @@ def health_check() -> Dict[str, Any]:
     }
 
 
+def _propagacao_cmc_homografia(
+    dados_rastreamento: Dict[int, Dict[str, Any]],
+    homografia_info: Dict[str, Any],
+) -> None:
+    """Incorpora alertas de panning/escala (CMC) e confianca_geo em `homografia_info`."""
+    confianca_geo = "alta"
+    panning_detectado = False
+    escala_degradada = False
+
+    for dados in dados_rastreamento.values():
+        qualidade = dados.get("qualidade_track") or {}
+        if bool(qualidade.get("panning_detectado", False)):
+            panning_detectado = True
+        if bool(qualidade.get("escala_degradada", False)):
+            escala_degradada = True
+        cg = str(qualidade.get("confianca_geometrica", "alta") or "alta")
+        if cg == "baixa":
+            confianca_geo = "baixa"
+        elif cg == "indicativa" and confianca_geo != "baixa":
+            confianca_geo = "indicativa"
+
+    motivos: List[str] = list(homografia_info.get("motivos") or [])
+    if (panning_detectado or escala_degradada) and "panning_ou_escala_com_H_fixa" not in motivos:
+        motivos.append("panning_ou_escala_com_H_fixa")
+    if confianca_geo != "alta":
+        motivo_cg = f"confianca_geo:{confianca_geo}"
+        if motivo_cg not in motivos:
+            motivos.append(motivo_cg)
+
+    homografia_info["confianca_geometrica"] = confianca_geo
+    homografia_info["panning_detectado"] = panning_detectado
+    homografia_info["escala_degradada"] = escala_degradada
+    homografia_info["motivos"] = motivos
+    homografia_info["suspeito"] = bool(
+        homografia_info.get("suspeito", False)
+        or panning_detectado
+        or escala_degradada
+        or (confianca_geo != "alta")
+    )
+
+
 def _executar_pipeline_analise(
     sessao_id: str,
     caminho_upload: Path,
@@ -457,7 +533,7 @@ def _executar_pipeline_analise(
     evento: str,
     timings_ms: Optional[Dict[str, float]] = None,
     homografia_info: Optional[Dict[str, Any]] = None,
-) -> tuple[float, Dict[int, Dict[str, Any]]]:
+) -> tuple[float, Dict[int, Dict[str, Any]], List[Dict[str, Any]]]:
     """Executa inspeção, homografia, rastreamento e renderização medindo duration_ms por etapa."""
     etapas = timings_ms if timings_ms is not None else {}
 
@@ -488,6 +564,10 @@ def _executar_pipeline_analise(
     etapas["onnx_track"] = round((time.perf_counter() - t1) * 1000.0, 1)
     _log_uso_ram(sessao_id, "apos_rastreamento")
 
+    # Propaga sinais de panning/deriva de escala (CMC) do rastreador para o resumo de homografia do job
+    if homografia_info is not None:
+        _propagacao_cmc_homografia(dados_rastreamento, homografia_info)
+
     t2 = time.perf_counter()
     duracao_efetiva = meta_video["duracao_seg"]
     if duracao_efetiva <= 0 and dados_rastreamento:
@@ -517,7 +597,7 @@ def _executar_pipeline_analise(
     etapas["render"] = round((time.perf_counter() - t3) * 1000.0, 1)
     _log_uso_ram(sessao_id, "apos_renderizacao")
 
-    return duracao_efetiva, dados_rastreamento
+    return duracao_efetiva, dados_rastreamento, metricas_iniciais
 
 
 @app.post("/api/analisar-video")
@@ -608,7 +688,7 @@ async def analisar_video(
         _log_uso_ram(sessao_id, "apos_upload")
 
         # Executa o processamento pesado em thread separada para manter /health responsivo
-        duracao_efetiva, dados_rastreamento = await asyncio.to_thread(
+        duracao_efetiva, dados_rastreamento, metricas_iniciais = await asyncio.to_thread(
             _executar_pipeline_analise,
             sessao_id,
             caminho_upload,
@@ -661,6 +741,7 @@ async def analisar_video(
         "video_anotado_path": str(caminho_video_anotado),
         "video_anotado_url": f"/outputs/{caminho_video_anotado.name}",
         "dados_rastreamento": dados_rastreamento,
+        "metricas_cache": metricas_iniciais,
         "nomes_customizados": {},
         "ids_ocultos": [],
         "homografia_validacao": homografia_info,
@@ -676,6 +757,7 @@ async def analisar_video(
         extra={
             "atletas_validos": len(atletas),
             "duracao_clipe_seg": round(duracao_efetiva, 2),
+            "confianca_geo": str(homografia_info.get("confianca_geometrica", "alta")),
             "homografia_suspeita": bool(homografia_info.get("suspeito", False)),
             "homografia_fallback": bool(homografia_info.get("usou_fallback", False)),
             "homografia_motivos": homografia_info.get("motivos", []),
@@ -742,14 +824,7 @@ def exportar_csv_sessao(sessao_id: str) -> FileResponse:
     """Gera e retorna o arquivo .csv apenas com atletas visivel == True e 13 colunas exatas."""
     estado = _carregar_sessao(sessao_id)
 
-    atletas_ativos = processar_telemetria_atletas(
-        dados_rastreamento=estado["dados_rastreamento"],
-        data_sessao=estado["data"],
-        evento=estado["evento"],
-        nomes_customizados=estado["nomes_customizados"],
-        ids_removidos=estado["ids_ocultos"],
-        duracao_clipe_seg=estado.get("duracao_seg"),
-    )
+    atletas_ativos = _obter_metricas_sessao(estado, filtrar_ocultos=True)
 
     caminho_csv = OUTPUTS_DIR / f"5playsports_science_{sessao_id}.csv"
     gerar_csv(atletas_ativos=atletas_ativos, output_path=caminho_csv)
