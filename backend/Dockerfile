@@ -11,6 +11,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /export
 
+# Bibliotecas mínimas exigidas pelo cv2 (puxado transitivamente pelo ultralytics)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libglib2.0-0 \
+    libgl1 \
+    libxcb1 \
+    libxext6 \
+    libxrender1 \
+    libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \
     torch torchvision \
     && pip install --no-cache-dir "ultralytics>=8.3.0,<9.0.0" "onnx>=1.16.0,<2.0.0"
@@ -45,7 +55,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY requirements-runtime.txt .
-RUN pip install --no-cache-dir -r requirements-runtime.txt
+# Remove opencv-python puxado transitivamente pelo supervision e garante apenas a versão headless
+RUN pip install --no-cache-dir -r requirements-runtime.txt \
+    && (pip uninstall -y opencv-python || true) \
+    && pip install --no-cache-dir --force-reinstall --no-deps "opencv-python-headless>=4.10.0,<5.0.0"
 
 RUN mkdir -p /app/data/uploads /app/data/outputs /app/models \
     && chmod -R 777 /app/data /app/models
