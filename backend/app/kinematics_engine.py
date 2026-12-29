@@ -433,13 +433,35 @@ def calcular_metricas_atleta(
     dt_validos_med = dt[dt > 1e-4]
     dt_mediano = float(np.median(dt_validos_med)) if len(dt_validos_med) > 0 else (1.0 / max(fps, 1.0))
 
-    mascarar_por_estabilidade = bool(estabilidade["mascarar_intensidade"])
+    qualidade_geo = dados_atleta.get("qualidade_track") or {}
+    frac_borda = float(qualidade_geo.get("frac_borda", 0.0) or 0.0)
+    var_escala_bbox = float(qualidade_geo.get("var_escala_bbox", 1.0) or 1.0)
+    escala_degradada_cmc = bool(qualidade_geo.get("escala_degradada", False))
+    panning_detectado = bool(qualidade_geo.get("panning_detectado", False))
+    confianca_geo = str(qualidade_geo.get("confianca_geometrica", "alta") or "alta")
+
+    motivos_geo: List[str] = []
+    if frac_borda >= 0.40:
+        motivos_geo.append(f"borda({frac_borda * 100.0:.0f}%)")
+    if var_escala_bbox >= 2.2:
+        motivos_geo.append(f"escala_bbox({var_escala_bbox:.2f}x)")
+    if escala_degradada_cmc:
+        motivos_geo.append("escala_cmc_degradada")
+
+    mascarar_por_geo = bool(motivos_geo)
+    mascarar_por_estabilidade = bool(estabilidade["mascarar_intensidade"]) or mascarar_por_geo
     if mascarar_por_estabilidade:
+        motivo_log = str(estabilidade["motivo"])
+        if motivos_geo:
+            motivo_geo_str = ",".join(motivos_geo)
+            motivo_log = motivo_geo_str if motivo_log == "ok" else f"{motivo_log},{motivo_geo_str}"
         logger.info(
-            "[METRICA_MASCARADA] tracker_id=%s motivo=%s amostras=%d (min=%d) cobertura=%.0f%% "
-            "(min=%.0f%%) outliers=%d/%d fps_ef=%.1f",
+            "[METRICA_MASCARADA] tracker_id=%s motivo=%s confianca_geo=%s panning=%s "
+            "amostras=%d (min=%d) cobertura=%.0f%% (min=%.0f%%) outliers=%d/%d fps_ef=%.1f",
             int(tracker_id),
-            estabilidade["motivo"],
+            motivo_log,
+            confianca_geo,
+            panning_detectado,
             len(timestamps),
             estabilidade["n_min_amostras"],
             estabilidade["cobertura"] * 100.0,
@@ -452,6 +474,8 @@ def calcular_metricas_atleta(
             stats["tracks_mascarados"] = stats.get("tracks_mascarados", 0) + 1
             if "esparso" in str(estabilidade["motivo"]):
                 stats["tracks_esparsos"] = stats.get("tracks_esparsos", 0) + 1
+            if mascarar_por_geo:
+                stats["tracks_mascarados_geo"] = stats.get("tracks_mascarados_geo", 0) + 1
 
     # 1. Suavização espacial/temporal curta (EMA + Savitzky-Golay/média móvel centrada)
     ema_span = max(2, min(6, int(round(fps * 0.25))))
@@ -687,10 +711,21 @@ def processar_telemetria_atletas(
         "tracks_esparsos": 0,
         "tracks_instaveis": 0,
         "tracks_mascarados": 0,
+        "tracks_mascarados_geo": 0,
         "tracks_dist_baixa": 0,
         "outliers_salto": 0,
         "outliers_vel": 0,
     }
+    confianca_global = "alta"
+    for dados in dados_rastreamento.values():
+        qg = dados.get("qualidade_track") or {}
+        cg = str(qg.get("confianca_geometrica", "alta") or "alta")
+        if cg == "baixa":
+            confianca_global = "baixa"
+            break
+        if cg == "indicativa":
+            confianca_global = "indicativa"
+
     tabela: List[Dict[str, Any]] = []
     for tid_raw, dados in sorted(dados_rastreamento.items(), key=lambda kv: int(kv[0])):
         tid = int(tid_raw)
@@ -712,17 +747,20 @@ def processar_telemetria_atletas(
 
     logger.info(
         "[TELEMETRIA_RESUMO] tracks_entrada=%d tracks_validos=%d tracks_curtos=%d "
-        "tracks_esparsos=%d tracks_instaveis=%d tracks_mascarados=%d tracks_dist_baixa=%d "
-        "outliers_salto=%d outliers_vel=%d",
+        "tracks_esparsos=%d tracks_instaveis=%d tracks_mascarados=%d "
+        "tracks_mascarados_geo=%d tracks_dist_baixa=%d "
+        "outliers_salto=%d outliers_vel=%d confianca_geo=%s",
         len(dados_rastreamento),
         len(tabela),
         stats["tracks_curtos"],
         stats["tracks_esparsos"],
         stats["tracks_instaveis"],
         stats["tracks_mascarados"],
+        stats["tracks_mascarados_geo"],
         stats["tracks_dist_baixa"],
         stats["outliers_salto"],
         stats["outliers_vel"],
+        confianca_global,
     )
 
     return tabela

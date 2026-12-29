@@ -43,6 +43,11 @@ MIN_AMOSTRAS_TRACK: int = 3
 MAX_RAZAO_OUTLIERS_TRACK: float = 0.85
 MIN_AMOSTRAS_CHECK_OUTLIER_RATIO: int = 6
 JANELA_VEL_SUSTENTADA_SEG: float = 0.60
+# Limiares leves de CMC (panning lateral / deriva de escala) sem buffers extras
+PAN_FRAME_LIMIAR_FRAC_LARGURA: float = 0.008  # >=0.8% da largura por frame amostrado
+PAN_ACUM_LIMIAR_INDICATIVO: float = 0.12     # >=12% da largura acumulado no clipe
+PAN_ACUM_LIMIAR_DEGRADADO: float = 0.25      # >=25% da largura -> confiança geométrica baixa
+ESCALA_VARIACAO_LIMIAR_PCT: float = 8.0      # >=8% de variação de escala acumulada
 
 
 def _normalizar_nome_preset(preset_medida: str) -> str:
@@ -414,6 +419,18 @@ class _CompensadorPanoramicoOpticalFlow:
         # Matriz acumulada que mapeia pixels do frame atual t -> frame de referência 0
         self.c_t_para_ref: np.ndarray = np.eye(3, dtype=np.float64)
         self._frames_desde_redeteccao: int = 0
+        # Acumuladores leves de CMC (apenas escalares, sem buffers extras de imagem)
+        self.frames_atualizados: int = 0
+        self.frames_pan_relevante: int = 0
+        self.frames_pan_nao_compensado: int = 0
+        self.deslocamento_acumulado_px: float = 0.0
+        self.deslocamento_pan_max_frame_px: float = 0.0
+        self.escala_acumulada: float = 1.0
+        self.escala_acumulada_min: float = 1.0
+        self.escala_acumulada_max: float = 1.0
+        self.ultimo_pan_relevante: bool = False
+        self.ultimo_pan_nao_compensado: bool = False
+        self.ultimo_desloc_frame_frac: float = 0.0
 
         self._lk_params: Dict[str, Any] = {
             "winSize": (21, 21),
@@ -450,6 +467,10 @@ class _CompensadorPanoramicoOpticalFlow:
 
     def atualizar(self, frame_bgr: np.ndarray, bboxes_prev: Optional[np.ndarray] = None) -> np.ndarray:
         """Atualiza a estimativa de câmera para o frame atual e retorna C_{0 <- t} (3x3)."""
+        self.ultimo_pan_relevante = False
+        self.ultimo_pan_nao_compensado = False
+        self.ultimo_desloc_frame_frac = 0.0
+
         if self.escala_flow < 1.0:
             frame_flow = cv2.resize(
                 frame_bgr, (self.flow_w, self.flow_h), interpolation=cv2.INTER_AREA
@@ -467,6 +488,10 @@ class _CompensadorPanoramicoOpticalFlow:
             self.prev_pts = self._detectar_keypoints(self.prev_gray, bboxes_prev)
             self._frames_desde_redeteccao = 0
 
+        self.frames_atualizados += 1
+        comp_ok = False
+        desloc_frame_px = 0.0
+
         if self.prev_pts is not None and len(self.prev_pts) >= 12:
             curr_pts, status, _ = cv2.calcOpticalFlowPyrLK(
                 self.prev_gray, curr_gray, self.prev_pts, None, **self._lk_params
@@ -478,6 +503,12 @@ class _CompensadorPanoramicoOpticalFlow:
 
                 if len(pts_ant) >= 12:
                     deslocamento_mediano = float(np.median(np.linalg.norm(pts_atu - pts_ant, axis=1)))
+                    desloc_frame_px = deslocamento_mediano * self.inv_escala
+                    desloc_frac = desloc_frame_px / float(max(self.largura_px, 1))
+                    self.ultimo_desloc_frame_frac = desloc_frac
+                    if desloc_frac >= PAN_FRAME_LIMIAR_FRAC_LARGURA:
+                        self.ultimo_pan_relevante = True
+
                     # Só aplica transformação quando há movimento real acima do ruído subpixel
                     if deslocamento_mediano >= 0.25 * self.escala_flow:
                         affine, inliers = cv2.estimateAffinePartial2D(
@@ -512,10 +543,79 @@ class _CompensadorPanoramicoOpticalFlow:
                                     m_curr_para_prev = np.linalg.inv(m_prev_para_curr)
                                     self.c_t_para_ref = self.c_t_para_ref @ m_curr_para_prev
                                     self.prev_pts = pts_atu.reshape(-1, 1, 2)
+                                    comp_ok = True
+                                    translacao_orig = translacao * self.inv_escala
+                                    self.deslocamento_acumulado_px += translacao_orig
+                                    if translacao_orig > self.deslocamento_pan_max_frame_px:
+                                        self.deslocamento_pan_max_frame_px = translacao_orig
+                                    self.ultimo_desloc_frame_frac = max(
+                                        self.ultimo_desloc_frame_frac,
+                                        translacao_orig / float(max(self.largura_px, 1)),
+                                    )
+                                    if self.ultimo_desloc_frame_frac >= PAN_FRAME_LIMIAR_FRAC_LARGURA:
+                                        self.ultimo_pan_relevante = True
+                                    self.escala_acumulada = float(
+                                        np.clip(self.escala_acumulada * escala, 0.5, 2.0)
+                                    )
+                                    self.escala_acumulada_min = min(
+                                        self.escala_acumulada_min, self.escala_acumulada
+                                    )
+                                    self.escala_acumulada_max = max(
+                                        self.escala_acumulada_max, self.escala_acumulada
+                                    )
+
+        if self.ultimo_pan_relevante:
+            self.frames_pan_relevante += 1
+            if not comp_ok:
+                self.deslocamento_acumulado_px += desloc_frame_px
+                if desloc_frame_px > self.deslocamento_pan_max_frame_px:
+                    self.deslocamento_pan_max_frame_px = desloc_frame_px
+                self.ultimo_pan_nao_compensado = True
+                self.frames_pan_nao_compensado += 1
 
         self.prev_gray = curr_gray
         self._frames_desde_redeteccao += 1
         return self.c_t_para_ref
+
+    def resumo_cmc(self) -> Dict[str, Any]:
+        """Retorna métricas resumidas de panning e deriva de escala para auditoria de confiança."""
+        largura = float(max(self.largura_px, 1))
+        desloc_acum_frac = self.deslocamento_acumulado_px / largura
+        desloc_max_frac = self.deslocamento_pan_max_frame_px / largura
+        frac_frames_pan = (
+            self.frames_pan_relevante / float(self.frames_atualizados)
+            if self.frames_atualizados > 0
+            else 0.0
+        )
+        var_escala_pct = (self.escala_acumulada_max - self.escala_acumulada_min) * 100.0
+        panning_detectado = (
+            desloc_acum_frac >= PAN_ACUM_LIMIAR_INDICATIVO
+            or frac_frames_pan >= 0.15
+            or desloc_max_frac >= 0.03
+        )
+        escala_degradada = (
+            var_escala_pct >= ESCALA_VARIACAO_LIMIAR_PCT
+            or desloc_acum_frac >= PAN_ACUM_LIMIAR_DEGRADADO
+        )
+        if escala_degradada:
+            confianca = "baixa"
+        elif panning_detectado:
+            confianca = "indicativa"
+        else:
+            confianca = "alta"
+
+        return {
+            "panning_detectado": panning_detectado,
+            "escala_degradada": escala_degradada,
+            "confianca_geometrica": confianca,
+            "desloc_acum_frac_largura": round(desloc_acum_frac, 4),
+            "desloc_max_frame_frac": round(desloc_max_frac, 4),
+            "frac_frames_pan": round(frac_frames_pan, 4),
+            "frames_pan_relevante": self.frames_pan_relevante,
+            "frames_pan_nao_compensado": self.frames_pan_nao_compensado,
+            "frames_atualizados": self.frames_atualizados,
+            "variacao_escala_pct": round(var_escala_pct, 2),
+        }
 
 
 def _filtrar_saltos_impossiveis_df(
@@ -1053,6 +1153,7 @@ def rastrear_atletas(
         compensador_camera = _CompensadorPanoramicoOpticalFlow(largura_px, altura_px)
 
         observacoes_por_atleta: Dict[int, List[Tuple[float, float, float, Tuple[float, float, float, float]]]] = {}
+        meta_atleta: Dict[int, List[float]] = {}  # [total, n_borda, n_pan, h_min, h_max]
         bboxes_anteriores: Optional[np.ndarray] = None
         frame_idx = 0
         frames_processados = 0
@@ -1138,27 +1239,57 @@ def rastrear_atletas(
                             xyxy[:, 3],
                         ]
                     )
-                    pontos_metros = _projetar_lote_para_metros(pontos_pes_px, h_efetiva)
+                    # Em frame com panning forte sem compensação confiável, evita transformar fundo em sprint
+                    if not compensador_camera.ultimo_pan_nao_compensado:
+                        pontos_metros = _projetar_lote_para_metros(pontos_pes_px, h_efetiva)
+                        pan_frame = compensador_camera.ultimo_pan_relevante
+                        lim_x_min = 0.05 * largura_px
+                        lim_x_max = 0.95 * largura_px
+                        lim_y_min = 0.08 * altura_px
+                        lim_y_max = 0.96 * altura_px
 
-                    for i, tid_raw in enumerate(tracker_ids):
-                        if tid_raw is None:
-                            continue
-                        tid = int(tid_raw)
-                        x_m = float(pontos_metros[i, 0])
-                        y_m = float(pontos_metros[i, 1])
-                        if not (np.isfinite(x_m) and np.isfinite(y_m)):
-                            continue
+                        for i, tid_raw in enumerate(tracker_ids):
+                            if tid_raw is None:
+                                continue
+                            tid = int(tid_raw)
+                            x_m = float(pontos_metros[i, 0])
+                            y_m = float(pontos_metros[i, 1])
+                            if not (np.isfinite(x_m) and np.isfinite(y_m)):
+                                continue
 
-                        bbox = (
-                            float(xyxy[i, 0]),
-                            float(xyxy[i, 1]),
-                            float(xyxy[i, 2]),
-                            float(xyxy[i, 3]),
-                        )
-                        observacoes_por_atleta.setdefault(tid, []).append(
-                            (timestamp_seg, x_m, y_m, bbox)
-                        )
-                    del xyxy, pontos_pes_px, pontos_metros
+                            x1_b = float(xyxy[i, 0])
+                            y1_b = float(xyxy[i, 1])
+                            x2_b = float(xyxy[i, 2])
+                            y2_b = float(xyxy[i, 3])
+                            bbox = (x1_b, y1_b, x2_b, y2_b)
+                            observacoes_por_atleta.setdefault(tid, []).append(
+                                (timestamp_seg, x_m, y_m, bbox)
+                            )
+
+                            pe_x = 0.5 * (x1_b + x2_b)
+                            pe_y = y2_b
+                            em_borda = (
+                                pe_x < lim_x_min
+                                or pe_x > lim_x_max
+                                or pe_y < lim_y_min
+                                or pe_y > lim_y_max
+                            )
+                            alt_b = max(1.0, y2_b - y1_b)
+                            st_tid = meta_atleta.get(tid)
+                            if st_tid is None:
+                                meta_atleta[tid] = [1.0, 1.0 if em_borda else 0.0, 1.0 if pan_frame else 0.0, alt_b, alt_b]
+                            else:
+                                st_tid[0] += 1.0
+                                if em_borda:
+                                    st_tid[1] += 1.0
+                                if pan_frame:
+                                    st_tid[2] += 1.0
+                                if alt_b < st_tid[3]:
+                                    st_tid[3] = alt_b
+                                if alt_b > st_tid[4]:
+                                    st_tid[4] = alt_b
+                        del pontos_metros
+                    del xyxy, pontos_pes_px
                 else:
                     bboxes_anteriores = None
 
@@ -1178,6 +1309,22 @@ def rastrear_atletas(
     finally:
         cap.release()
         gc.collect()
+
+    # Resumo global de deslocamento de câmara (CMC leve)
+    cmc = compensador_camera.resumo_cmc()
+    if cmc["panning_detectado"] or cmc["escala_degradada"]:
+        logger.warning(
+            "[ALERTA_HOMOGRAFIA] motivo=panning_ou_escala_com_H_fixa confianca=%s "
+            "desloc_acum=%.1f%%_largura desloc_max_frame=%.2f%% frames_pan=%d/%d "
+            "frames_pan_nao_comp=%d var_escala=%.1f%%",
+            cmc["confianca_geometrica"],
+            cmc["desloc_acum_frac_largura"] * 100.0,
+            cmc["desloc_max_frame_frac"] * 100.0,
+            cmc["frames_pan_relevante"],
+            cmc["frames_atualizados"],
+            cmc["frames_pan_nao_compensado"],
+            cmc["variacao_escala_pct"],
+        )
 
     # Consolida séries temporais e velocidades instantâneas suavizadas
     stats_rastreamento: Dict[str, int] = {
@@ -1200,15 +1347,35 @@ def rastrear_atletas(
         )
         if len(dados_suavizados["serie_temporal"]) < 2:
             continue
+
+        st_tid = meta_atleta.get(tid)
+        if st_tid and st_tid[0] > 0:
+            frac_borda = st_tid[1] / st_tid[0]
+            frac_pan = st_tid[2] / st_tid[0]
+            var_escala_bbox = st_tid[4] / max(st_tid[3], 1.0)
+        else:
+            frac_borda = 0.0
+            frac_pan = 0.0
+            var_escala_bbox = 1.0
+
         resultado_final[tid] = {
             "tracker_id": tid,
             **dados_suavizados,
+            "qualidade_track": {
+                "confianca_geometrica": cmc["confianca_geometrica"],
+                "panning_detectado": bool(cmc["panning_detectado"]),
+                "escala_degradada": bool(cmc["escala_degradada"]),
+                "frac_borda": round(frac_borda, 3),
+                "frac_pan": round(frac_pan, 3),
+                "var_escala_bbox": round(var_escala_bbox, 3),
+            },
         }
 
     logger.info(
         "[TRACK_RESUMO] backend=%s fps_orig=%.1f stride=%d fps_efetivo=%.1f "
         "tracks_brutos=%d tracks_validos=%d tracks_curtos_filtrados=%d "
-        "tracks_instaveis_filtrados=%d outliers_salto=%d outliers_vel=%d",
+        "tracks_instaveis_filtrados=%d outliers_salto=%d outliers_vel=%d "
+        "panning=%s desloc_cam_pct=%.1f confianca_geo=%s frames_pan_nao_comp=%d",
         backend_ativo,
         fps,
         stride,
@@ -1219,6 +1386,10 @@ def rastrear_atletas(
         stats_rastreamento["tracks_instaveis"],
         stats_rastreamento["outliers_salto"],
         stats_rastreamento["outliers_vel"],
+        cmc["panning_detectado"],
+        cmc["desloc_acum_frac_largura"] * 100.0,
+        cmc["confianca_geometrica"],
+        cmc["frames_pan_nao_compensado"],
     )
 
     return resultado_final
