@@ -36,6 +36,13 @@ MAX_DURACAO_VIDEO_SEG: float = 26.0
 # Limiar físico para rejeitar saltos espúrios de homografia/tracking (> 12.0 m/s = 43.2 km/h)
 LIMIAR_SALTO_MAX_MS: float = 12.0
 LIMIAR_SALTO_MAX_KMH: float = LIMIAR_SALTO_MAX_MS * 3.6
+# Pré-filtro permissivo apenas para descartar fragmentos claramente espúrios
+# (critério consolidado de estabilidade e persistência fica em kinematics_engine.py)
+MIN_DURACAO_TRACK_SEG: float = 0.60
+MIN_AMOSTRAS_TRACK: int = 3
+MAX_RAZAO_OUTLIERS_TRACK: float = 0.85
+MIN_AMOSTRAS_CHECK_OUTLIER_RATIO: int = 6
+JANELA_VEL_SUSTENTADA_SEG: float = 0.60
 
 
 def _normalizar_nome_preset(preset_medida: str) -> str:
@@ -333,10 +340,10 @@ def _filtrar_saltos_impossiveis_df(
     df: pd.DataFrame,
     tracker_id: Optional[int] = None,
     limiar_ms: float = LIMIAR_SALTO_MAX_MS,
-) -> pd.DataFrame:
+) -> Tuple[pd.DataFrame, int, float]:
     """Descarta observações com salto fisicamente impossível (|Δpos|/dt > limiar_ms)."""
     if len(df) < 2:
-        return df
+        return df, 0, 0.0
 
     ts = df["timestamp_seg"].to_numpy(dtype=np.float64)
     xs = df["x_raw"].to_numpy(dtype=np.float64)
@@ -372,15 +379,16 @@ def _filtrar_saltos_impossiveis_df(
             limiar_ms * 3.6,
         )
 
-    return df.iloc[indices_validos].reset_index(drop=True)
+    return df.iloc[indices_validos].reset_index(drop=True), descartados, max_vel_descartada_ms
 
 
 def _suavizar_serie_e_velocidades(
     observacoes: List[Tuple[float, float, float, Tuple[float, float, float, float]]],
     fps: float,
     tracker_id: Optional[int] = None,
+    _stats: Optional[Dict[str, int]] = None,
 ) -> Dict[str, Any]:
-    """Rejeita saltos impossíveis, suaviza (X, Y) em metros com dt real e deriva velocidade sem clamp 38.0."""
+    """Rejeita saltos impossíveis, suaviza (X, Y) em metros com dt real e deriva velocidade sustentada."""
     if not observacoes:
         return {
             "serie_temporal": [],
@@ -399,10 +407,32 @@ def _suavizar_serie_e_velocidades(
 
     # Remove eventuais timestamps duplicados mantendo a primeira ocorrência
     df = df.drop_duplicates(subset=["timestamp_seg"], keep="first").reset_index(drop=True)
+    n_brutos = len(df)
 
     # Rejeita saltos espúrios de homografia/tracking (> 12.0 m/s = 43.2 km/h) antes de suavizar
-    df = _filtrar_saltos_impossiveis_df(df, tracker_id=tracker_id, limiar_ms=LIMIAR_SALTO_MAX_MS)
-    if len(df) == 0:
+    df, descartados, _ = _filtrar_saltos_impossiveis_df(
+        df, tracker_id=tracker_id, limiar_ms=LIMIAR_SALTO_MAX_MS
+    )
+    if _stats is not None:
+        _stats["outliers_salto"] = _stats.get("outliers_salto", 0) + descartados
+
+    if n_brutos >= MIN_AMOSTRAS_CHECK_OUTLIER_RATIO and (descartados / float(n_brutos)) > MAX_RAZAO_OUTLIERS_TRACK:
+        logger.warning(
+            "[TRACK_DESCARTADO] tracker_id=%s motivo=espurio outliers=%d/%d (%.0f%%)",
+            tracker_id if tracker_id is not None else "?",
+            descartados,
+            n_brutos,
+            (descartados / float(n_brutos)) * 100.0,
+        )
+        if _stats is not None:
+            _stats["tracks_instaveis"] = _stats.get("tracks_instaveis", 0) + 1
+        return {
+            "serie_temporal": [],
+            "velocidades_ms": [],
+            "velocidades_kmh": [],
+        }
+
+    if len(df) < 2:
         return {
             "serie_temporal": [],
             "velocidades_ms": [],
@@ -415,10 +445,21 @@ def _suavizar_serie_e_velocidades(
     dt_mediano = float(np.median(dt_validos)) if len(dt_validos) > 0 else (1.0 / max(fps, 1.0))
     fps_real = float(np.clip(1.0 / max(dt_mediano, 1e-3), 1.0, 120.0))
 
-    # Suavização espacial/temporal curta: EMA leve + média móvel centrada (~0.25s)
-    ema_span = max(2, min(5, int(round(fps_real * 0.25))))
-    janela_pos = max(3, int(round(fps_real * 0.30)) | 1)
-    janela_vel = max(3, int(round(fps_real * 0.35)) | 1)
+    # Pré-filtro mínimo apenas para fragmentos ultracurtos; decisão final fica em kinematics_engine.py
+    duracao_track = float(df["timestamp_seg"].iloc[-1] - df["timestamp_seg"].iloc[0])
+    if len(df) < MIN_AMOSTRAS_TRACK or duracao_track < MIN_DURACAO_TRACK_SEG:
+        if _stats is not None:
+            _stats["tracks_curtos"] = _stats.get("tracks_curtos", 0) + 1
+        return {
+            "serie_temporal": [],
+            "velocidades_ms": [],
+            "velocidades_kmh": [],
+        }
+
+    # Suavização espacial/temporal curta: EMA leve + média móvel centrada (~0.30–0.35s)
+    ema_span = max(2, min(6, int(round(fps_real * 0.25))))
+    janela_pos = max(3, int(round(fps_real * 0.35)) | 1)
+    janela_vel = max(3, int(round(fps_real * JANELA_VEL_SUSTENTADA_SEG)) | 1)
 
     x_ema = df["x_raw"].ewm(span=ema_span, adjust=False).mean()
     y_ema = df["y_raw"].ewm(span=ema_span, adjust=False).mean()
@@ -440,10 +481,13 @@ def _suavizar_serie_e_velocidades(
         # Se ainda restar passo acima do limite físico após suavização, descarta (NaN) e registra log
         outliers_pos = np.isfinite(vel_passos) & (vel_passos > LIMIAR_SALTO_MAX_MS)
         if np.any(outliers_pos):
+            qtd_pos = int(np.sum(outliers_pos))
+            if _stats is not None:
+                _stats["outliers_vel"] = _stats.get("outliers_vel", 0) + qtd_pos
             logger.warning(
                 "[OUTLIER_VEL] tracker_id=%s passos_pos_suave=%d max=%.1f km/h descartados (limiar=%.1f km/h)",
                 tracker_id if tracker_id is not None else "?",
-                int(np.sum(outliers_pos)),
+                qtd_pos,
                 float(np.max(vel_passos[outliers_pos])) * 3.6,
                 LIMIAR_SALTO_MAX_KMH,
             )
@@ -954,17 +998,45 @@ def rastrear_atletas(
         gc.collect()
 
     # Consolida séries temporais e velocidades instantâneas suavizadas
+    stats_rastreamento: Dict[str, int] = {
+        "tracks_curtos": 0,
+        "tracks_instaveis": 0,
+        "outliers_salto": 0,
+        "outliers_vel": 0,
+    }
     resultado_final: Dict[int, Dict[str, Any]] = {}
     for tid, obs in sorted(observacoes_por_atleta.items()):
-        # Descarta ruídos isolados de 1 frame sem trajetória temporal
-        if len(obs) < 2:
+        # Descarta ruídos isolados com pouquíssimas amostras antes da suavização
+        if len(obs) < MIN_AMOSTRAS_TRACK:
+            stats_rastreamento["tracks_curtos"] += 1
             continue
-        dados_suavizados = _suavizar_serie_e_velocidades(obs, fps=fps_efetivo, tracker_id=tid)
+        dados_suavizados = _suavizar_serie_e_velocidades(
+            obs,
+            fps=fps_efetivo,
+            tracker_id=tid,
+            _stats=stats_rastreamento,
+        )
         if len(dados_suavizados["serie_temporal"]) < 2:
             continue
         resultado_final[tid] = {
             "tracker_id": tid,
             **dados_suavizados,
         }
+
+    logger.info(
+        "[TRACK_RESUMO] backend=%s fps_orig=%.1f stride=%d fps_efetivo=%.1f "
+        "tracks_brutos=%d tracks_validos=%d tracks_curtos_filtrados=%d "
+        "tracks_instaveis_filtrados=%d outliers_salto=%d outliers_vel=%d",
+        backend_ativo,
+        fps,
+        stride,
+        fps_efetivo,
+        len(observacoes_por_atleta),
+        len(resultado_final),
+        stats_rastreamento["tracks_curtos"],
+        stats_rastreamento["tracks_instaveis"],
+        stats_rastreamento["outliers_salto"],
+        stats_rastreamento["outliers_vel"],
+    )
 
     return resultado_final
