@@ -12,7 +12,9 @@ navegadores web (`avc1` com fallback automático para `mp4v`) contendo:
 
 from __future__ import annotations
 
+import gc
 import logging
+import os
 import shutil
 import subprocess
 import unicodedata
@@ -386,10 +388,11 @@ def renderizar_video_anotado(
         largura_orig = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1280
         altura_orig = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 720
 
-        # Redimensionamento leve caso o vídeo original seja maior que 1280px de largura
+        # Redimensiona vídeos 1080p para reduzir consumo de RAM no OpenCV e FFmpeg (padrão: máx. 960px)
+        max_render_width = max(480, int(os.environ.get("MAX_RENDER_WIDTH", "960") or "960"))
         escala = 1.0
-        if largura_orig > 1280:
-            escala = 1280.0 / float(largura_orig)
+        if largura_orig > max_render_width:
+            escala = float(max_render_width) / float(largura_orig)
         largura_out = int(round(largura_orig * escala))
         altura_out = int(round(altura_orig * escala))
         # Garante dimensões pares exigidas pelo codec H.264 (yuv420p)
@@ -413,6 +416,8 @@ def renderizar_video_anotado(
         )
 
         frame_idx = 0
+        ultimos_itens: List[Tuple[int, Tuple[float, float, float, float], float]] = []
+        ultimo_frame_com_det = -999
         while True:
             ret, frame = cap.read()
             if not ret or frame is None:
@@ -420,12 +425,22 @@ def renderizar_video_anotado(
 
             timestamp_seg = frame_idx / fps
             if timestamp_seg > max_duracao_seg:
+                del frame
                 break
 
             if largura_out != largura_orig or altura_out != altura_orig:
                 frame = cv2.resize(frame, (largura_out, altura_out), interpolation=cv2.INTER_AREA)
 
-            itens_frame = deteccoes_por_frame.get(frame_idx, [])
+            itens_frame = deteccoes_por_frame.get(frame_idx)
+            if itens_frame:
+                ultimos_itens = itens_frame
+                ultimo_frame_com_det = frame_idx
+            elif ultimos_itens and (frame_idx - ultimo_frame_com_det) <= 3:
+                # Mantém as elipses/etiquetas estáveis entre frames pulados pelo stride
+                itens_frame = ultimos_itens
+            else:
+                itens_frame = []
+
             if itens_frame:
                 bboxes = np.array(
                     [
@@ -468,16 +483,19 @@ def renderizar_video_anotado(
             )
 
             writer.write(frame)
+            del frame
             frame_idx += 1
 
     finally:
         cap.release()
         if writer is not None:
             writer.release()
+        gc.collect()
 
     try:
         _converter_para_h264_web(temp_mp4, destino)
     finally:
         temp_mp4.unlink(missing_ok=True)
+        gc.collect()
 
     return destino

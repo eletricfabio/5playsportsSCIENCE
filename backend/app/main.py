@@ -12,12 +12,14 @@ disponibilizando CORS liberado, arquivos estáticos em `/outputs` e os endpoints
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import asyncio
 import gc
 import json
 import logging
 import os
 import re
 import shutil
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -71,6 +73,9 @@ REGEX_SESSAO_ID = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
 # Armazenamento em memória apoiado por persistência local em JSON
 SESSOES_MEMORIA: Dict[str, Dict[str, Any]] = {}
 _ULTIMA_LIMPEZA_TS: float = 0.0
+# Trava global para impedir 2 processamentos simultâneos (protege contra OOM em 512 MB RAM)
+PROCESSAMENTO_LOCK = threading.Lock()
+UPLOAD_CHUNK_BYTES = 256 * 1024  # 256 KB
 
 
 def limpar_arquivos_temporarios_antigos(max_idade_seg: int = MAX_IDADE_ARQUIVOS_SEG) -> int:
@@ -293,33 +298,36 @@ def _montar_atletas_resposta(
 
 def _re_renderizar_video_em_segundo_plano(sessao_id: str) -> None:
     """Atualiza o vídeo anotado em disco com os novos nomes/IDs ocultos sem travar o PATCH."""
-    try:
-        estado = _carregar_sessao(sessao_id)
-        video_original = Path(estado["video_original_path"])
-        video_destino = Path(estado["video_anotado_path"])
-        video_temp = video_destino.with_name(f"{sessao_id}_anotado_tmp.mp4")
+    with PROCESSAMENTO_LOCK:
+        try:
+            estado = _carregar_sessao(sessao_id)
+            video_original = Path(estado["video_original_path"])
+            video_destino = Path(estado["video_anotado_path"])
+            video_temp = video_destino.with_name(f"{sessao_id}_anotado_tmp.mp4")
 
-        metricas_ativas = processar_telemetria_atletas(
-            dados_rastreamento=estado["dados_rastreamento"],
-            data_sessao=estado["data"],
-            evento=estado["evento"],
-            nomes_customizados=estado["nomes_customizados"],
-            ids_removidos=estado["ids_ocultos"],
-            duracao_clipe_seg=estado.get("duracao_seg"),
-        )
+            metricas_ativas = processar_telemetria_atletas(
+                dados_rastreamento=estado["dados_rastreamento"],
+                data_sessao=estado["data"],
+                evento=estado["evento"],
+                nomes_customizados=estado["nomes_customizados"],
+                ids_removidos=estado["ids_ocultos"],
+                duracao_clipe_seg=estado.get("duracao_seg"),
+            )
 
-        renderizar_video_anotado(
-            video_path=video_original,
-            dados_rastreamento=estado["dados_rastreamento"],
-            output_path=video_temp,
-            nomes_customizados=estado["nomes_customizados"],
-            ids_ocultos=estado["ids_ocultos"],
-            max_duracao_seg=MAX_DURACAO_UPLOAD_SEG,
-            metricas_cinematicas=metricas_ativas,
-        )
-        video_temp.replace(video_destino)
-    except Exception:
-        logger.exception("Falha ao re-renderizar vídeo anotado da sessão %s.", sessao_id)
+            renderizar_video_anotado(
+                video_path=video_original,
+                dados_rastreamento=estado["dados_rastreamento"],
+                output_path=video_temp,
+                nomes_customizados=estado["nomes_customizados"],
+                ids_ocultos=estado["ids_ocultos"],
+                max_duracao_seg=MAX_DURACAO_UPLOAD_SEG,
+                metricas_cinematicas=metricas_ativas,
+            )
+            video_temp.replace(video_destino)
+        except Exception:
+            logger.exception("Falha ao re-renderizar vídeo anotado da sessão %s.", sessao_id)
+        finally:
+            gc.collect()
 
 
 @app.get("/health")
@@ -330,6 +338,60 @@ def health_check() -> Dict[str, Any]:
         "service": "5playsports-science",
         "sessoes_ativas": len(SESSOES_MEMORIA),
     }
+
+
+def _executar_pipeline_analise(
+    caminho_upload: Path,
+    caminho_video_anotado: Path,
+    pontos_parsed: Any,
+    preset_norm: str,
+    dimensoes_parsed: Any,
+    data: str,
+    evento: str,
+) -> tuple[float, Dict[int, Dict[str, Any]]]:
+    """Executa inspeção, homografia, rastreamento e renderização de forma síncrona (em thread)."""
+    meta_video = _inspecionar_video(caminho_upload)
+
+    matriz_homografia = calcular_homografia(
+        pontos_pixel=pontos_parsed,
+        preset_medida=preset_norm,
+        dimensoes_custom=dimensoes_parsed,
+        frame_size=(meta_video["largura"], meta_video["altura"]),
+    )
+
+    dados_rastreamento = rastrear_atletas(
+        video_path=caminho_upload,
+        matriz_homografia=matriz_homografia,
+        max_duracao_seg=MAX_DURACAO_UPLOAD_SEG,
+        model_path=_resolver_caminho_modelo(),
+    )
+    gc.collect()
+
+    duracao_efetiva = meta_video["duracao_seg"]
+    if duracao_efetiva <= 0 and dados_rastreamento:
+        duracao_efetiva = max(
+            d["serie_temporal"][-1][0]
+            for d in dados_rastreamento.values()
+            if d.get("serie_temporal")
+        )
+
+    metricas_iniciais = processar_telemetria_atletas(
+        dados_rastreamento=dados_rastreamento,
+        data_sessao=data,
+        evento=evento,
+        duracao_clipe_seg=duracao_efetiva,
+    )
+
+    renderizar_video_anotado(
+        video_path=caminho_upload,
+        dados_rastreamento=dados_rastreamento,
+        output_path=caminho_video_anotado,
+        max_duracao_seg=MAX_DURACAO_UPLOAD_SEG,
+        metricas_cinematicas=metricas_iniciais,
+    )
+    gc.collect()
+
+    return duracao_efetiva, dados_rastreamento
 
 
 @app.post("/api/analisar-video")
@@ -347,6 +409,7 @@ async def analisar_video(
     nome_arquivo = Path(file.filename or "clipe.mp4").name
     extensao = Path(nome_arquivo).suffix.lower() or ".mp4"
     if extensao not in EXTENSOES_VIDEO_PERMITIDAS:
+        await file.close()
         raise HTTPException(
             status_code=400,
             detail=f"Formato de vídeo não suportado: '{extensao}'.",
@@ -354,6 +417,7 @@ async def analisar_video(
 
     preset_norm = preset_medida.strip().lower().replace("-", "_")
     if preset_norm not in PRESETS_MEDIDAS_CAMPO:
+        await file.close()
         raise HTTPException(
             status_code=422,
             detail=f"preset_medida inválido. Use: {list(PRESETS_MEDIDAS_CAMPO.keys())}.",
@@ -362,57 +426,40 @@ async def analisar_video(
     pontos_parsed = _parse_json_opcional(pontos_pixel, "pontos_pixel")
     dimensoes_parsed = _parse_json_opcional(dimensoes_custom, "dimensoes_custom")
 
+    if not PROCESSAMENTO_LOCK.acquire(blocking=False):
+        await file.close()
+        raise HTTPException(
+            status_code=429,
+            detail="O servidor já está processando outro vídeo. Aguarde a conclusão e tente novamente.",
+        )
+
     sessao_id = uuid.uuid4().hex[:12]
     caminho_upload = UPLOADS_DIR / f"{sessao_id}{extensao}"
     caminho_video_anotado = OUTPUTS_DIR / f"{sessao_id}_anotado.mp4"
 
     try:
-        with caminho_upload.open("wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-    finally:
-        await file.close()
+        # Grava o upload em disco em streaming (blocos de 256 KB), sem carregar o arquivo inteiro na RAM
+        try:
+            with caminho_upload.open("wb") as buffer:
+                while True:
+                    chunk = await file.read(UPLOAD_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    buffer.write(chunk)
+        finally:
+            await file.close()
 
-    try:
-        meta_video = _inspecionar_video(caminho_upload)
-
-        matriz_homografia = calcular_homografia(
-            pontos_pixel=pontos_parsed,
-            preset_medida=preset_norm,
-            dimensoes_custom=dimensoes_parsed,
-            frame_size=(meta_video["largura"], meta_video["altura"]),
+        # Executa o processamento pesado em thread separada para manter /health responsivo
+        duracao_efetiva, dados_rastreamento = await asyncio.to_thread(
+            _executar_pipeline_analise,
+            caminho_upload,
+            caminho_video_anotado,
+            pontos_parsed,
+            preset_norm,
+            dimensoes_parsed,
+            data,
+            evento,
         )
-
-        dados_rastreamento = rastrear_atletas(
-            video_path=caminho_upload,
-            matriz_homografia=matriz_homografia,
-            max_duracao_seg=MAX_DURACAO_UPLOAD_SEG,
-            model_path=_resolver_caminho_modelo(),
-        )
-        gc.collect()
-
-        duracao_efetiva = meta_video["duracao_seg"]
-        if duracao_efetiva <= 0 and dados_rastreamento:
-            duracao_efetiva = max(
-                d["serie_temporal"][-1][0]
-                for d in dados_rastreamento.values()
-                if d.get("serie_temporal")
-            )
-
-        metricas_iniciais = processar_telemetria_atletas(
-            dados_rastreamento=dados_rastreamento,
-            data_sessao=data,
-            evento=evento,
-            duracao_clipe_seg=duracao_efetiva,
-        )
-
-        renderizar_video_anotado(
-            video_path=caminho_upload,
-            dados_rastreamento=dados_rastreamento,
-            output_path=caminho_video_anotado,
-            max_duracao_seg=MAX_DURACAO_UPLOAD_SEG,
-            metricas_cinematicas=metricas_iniciais,
-        )
-        gc.collect()
     except HTTPException:
         caminho_upload.unlink(missing_ok=True)
         raise
@@ -426,6 +473,9 @@ async def analisar_video(
             status_code=500,
             detail=f"Erro interno no processamento de visão computacional: {exc}",
         ) from exc
+    finally:
+        PROCESSAMENTO_LOCK.release()
+        gc.collect()
 
     estado_sessao: Dict[str, Any] = {
         "sessao_id": sessao_id,

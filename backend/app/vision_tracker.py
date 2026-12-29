@@ -10,7 +10,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import logging
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -453,6 +456,8 @@ def rastrear_atletas(
     conf_threshold: float = 0.30,
     max_duracao_seg: float = MAX_DURACAO_VIDEO_SEG,
     model_path: str = "yolo11n.pt",
+    frame_stride: Optional[int] = None,
+    imgsz: Optional[int] = None,
 ) -> Dict[int, Dict[str, Any]]:
     """Detecta e rastreia atletas frame a frame usando YOLO11n + ByteTrack com Optical Flow.
 
@@ -462,6 +467,8 @@ def rastrear_atletas(
         conf_threshold: Limiar mínimo de confiança do detector YOLO para classe 'person'.
         max_duracao_seg: Duração máxima processada em segundos (padrão: 26.0s).
         model_path: Caminho/nome do modelo Ultralytics (padrão: 'yolo11n.pt').
+        frame_stride: Intervalo entre frames processados (None/0 = automático: 2 em >=24fps).
+        imgsz: Dimensão de inferência do YOLO (padrão: 640, configurável via YOLO_IMGSZ).
 
     Returns:
         Dicionário mapeando cada `tracker_id` (int) para:
@@ -473,6 +480,13 @@ def rastrear_atletas(
         }
     """
     import supervision as sv
+
+    try:
+        import torch
+
+        inference_ctx = torch.inference_mode()
+    except Exception:
+        inference_ctx = contextlib.nullcontext()
 
     caminho = Path(video_path)
     if not caminho.is_file():
@@ -487,11 +501,25 @@ def rastrear_atletas(
         if not np.isfinite(fps) or fps <= 1.0 or fps > 240.0:
             fps = 30.0
 
+        # Stride configurável (FRAME_STRIDE): pula frames em clipes >= 24fps para cortar CPU/RAM pela metade
+        if frame_stride is None:
+            env_stride = int(os.environ.get("FRAME_STRIDE", "0") or "0")
+            stride = env_stride if env_stride >= 1 else (2 if fps >= 24.0 else 1)
+        else:
+            stride = max(1, int(frame_stride))
+
+        if imgsz is None:
+            env_imgsz = int(os.environ.get("YOLO_IMGSZ", "640") or "640")
+            yolo_imgsz = max(320, min(640, env_imgsz))
+        else:
+            yolo_imgsz = max(320, min(640, int(imgsz)))
+
         largura_px = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1920
         altura_px = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 1080
 
-        # Reduz frame enviado ao YOLO (máx. 960px) para economizar memória em instâncias de 512 MB
-        det_scale = min(1.0, 960.0 / float(max(largura_px, 1)))
+        # Reduz frame enviado ao YOLO (máx. 960px, configurável via MAX_DET_WIDTH)
+        max_det_width = max(480, int(os.environ.get("MAX_DET_WIDTH", "960") or "960"))
+        det_scale = min(1.0, float(max_det_width) / float(max(largura_px, 1)))
         det_w = max(1, int(round(largura_px * det_scale)))
         det_h = max(1, int(round(altura_px * det_scale)))
         inv_det_scale = 1.0 / det_scale
@@ -507,9 +535,10 @@ def rastrear_atletas(
             if h_base.shape != (3, 3) or not np.isfinite(h_base).all():
                 raise ValueError("matriz_homografia deve ser uma matriz numpy 3x3 finita.")
 
+        fps_efetivo = fps / float(stride)
         modelo = _obter_modelo_yolo(model_path)
         usar_sv_bytetrack = hasattr(sv, "ByteTrack")
-        tracker = _criar_bytetrack(sv, fps) if usar_sv_bytetrack else None
+        tracker = _criar_bytetrack(sv, fps_efetivo) if usar_sv_bytetrack else None
         if not usar_sv_bytetrack:
             logger.warning(
                 "supervision %s não expõe ByteTrack; usando tracking nativo ByteTrack do Ultralytics.",
@@ -520,91 +549,110 @@ def rastrear_atletas(
         observacoes_por_atleta: Dict[int, List[Tuple[float, float, float, Tuple[float, float, float, float]]]] = {}
         bboxes_anteriores: Optional[np.ndarray] = None
         frame_idx = 0
+        frames_processados = 0
 
-        while True:
-            ret, frame = cap.read()
-            if not ret or frame is None:
-                break
+        with inference_ctx:
+            while True:
+                ret, frame = cap.read()
+                if not ret or frame is None:
+                    break
 
-            timestamp_seg = frame_idx / fps
-            if timestamp_seg > max_duracao_seg:
-                break
+                timestamp_seg = frame_idx / fps
+                if timestamp_seg > max_duracao_seg:
+                    del frame
+                    break
 
-            # Compensação de movimento panorâmico (C_{0 <- t})
-            c_t_para_ref = compensador_camera.atualizar(frame, bboxes_prev=bboxes_anteriores)
-            h_efetiva = h_base @ c_t_para_ref
+                if stride > 1 and (frame_idx % stride) != 0:
+                    del frame
+                    frame_idx += 1
+                    continue
 
-            if det_scale < 1.0:
-                frame_det = cv2.resize(frame, (det_w, det_h), interpolation=cv2.INTER_AREA)
-            else:
-                frame_det = frame
+                # Compensação de movimento panorâmico (C_{0 <- t})
+                c_t_para_ref = compensador_camera.atualizar(frame, bboxes_prev=bboxes_anteriores)
+                h_efetiva = h_base @ c_t_para_ref
 
-            # Detecção YOLO11n filtrada exclusivamente para classe 0 ('person')
-            if usar_sv_bytetrack and tracker is not None:
-                resultados = modelo.predict(
-                    frame_det,
-                    classes=[0],
-                    conf=conf_threshold,
-                    imgsz=640,
-                    verbose=False,
-                )
-                deteccoes = sv.Detections.from_ultralytics(resultados[0])
-                deteccoes_rastreadas = tracker.update_with_detections(deteccoes)
-            else:
-                resultados = modelo.track(
-                    frame_det,
-                    classes=[0],
-                    conf=conf_threshold,
-                    imgsz=640,
-                    persist=True,
-                    tracker="bytetrack.yaml",
-                    verbose=False,
-                )
-                deteccoes_rastreadas = sv.Detections.from_ultralytics(resultados[0])
+                if det_scale < 1.0:
+                    frame_det = cv2.resize(frame, (det_w, det_h), interpolation=cv2.INTER_AREA)
+                else:
+                    frame_det = frame
 
-            if len(deteccoes_rastreadas) > 0 and deteccoes_rastreadas.tracker_id is not None:
-                xyxy = (
-                    deteccoes_rastreadas.xyxy * inv_det_scale
-                    if det_scale < 1.0
-                    else deteccoes_rastreadas.xyxy
-                )
-                tracker_ids = deteccoes_rastreadas.tracker_id
-                bboxes_anteriores = xyxy
-
-                # Base dos pés de cada atleta: ponto médio horizontal em X e base inferior Y2
-                pontos_pes_px = np.column_stack(
-                    [
-                        (xyxy[:, 0] + xyxy[:, 2]) * 0.5,
-                        xyxy[:, 3],
-                    ]
-                )
-                pontos_metros = _projetar_lote_para_metros(pontos_pes_px, h_efetiva)
-
-                for i, tid_raw in enumerate(tracker_ids):
-                    if tid_raw is None:
-                        continue
-                    tid = int(tid_raw)
-                    x_m = float(pontos_metros[i, 0])
-                    y_m = float(pontos_metros[i, 1])
-                    if not (np.isfinite(x_m) and np.isfinite(y_m)):
-                        continue
-
-                    bbox = (
-                        float(xyxy[i, 0]),
-                        float(xyxy[i, 1]),
-                        float(xyxy[i, 2]),
-                        float(xyxy[i, 3]),
+                # Detecção YOLO11n filtrada exclusivamente para classe 0 ('person')
+                if usar_sv_bytetrack and tracker is not None:
+                    resultados = modelo.predict(
+                        frame_det,
+                        classes=[0],
+                        conf=conf_threshold,
+                        imgsz=yolo_imgsz,
+                        verbose=False,
                     )
-                    observacoes_por_atleta.setdefault(tid, []).append(
-                        (timestamp_seg, x_m, y_m, bbox)
+                    deteccoes = sv.Detections.from_ultralytics(resultados[0])
+                    deteccoes_rastreadas = tracker.update_with_detections(deteccoes)
+                    del deteccoes
+                else:
+                    resultados = modelo.track(
+                        frame_det,
+                        classes=[0],
+                        conf=conf_threshold,
+                        imgsz=yolo_imgsz,
+                        persist=True,
+                        tracker="bytetrack.yaml",
+                        verbose=False,
                     )
-            else:
-                bboxes_anteriores = None
+                    deteccoes_rastreadas = sv.Detections.from_ultralytics(resultados[0])
 
-            frame_idx += 1
+                if len(deteccoes_rastreadas) > 0 and deteccoes_rastreadas.tracker_id is not None:
+                    xyxy = (
+                        deteccoes_rastreadas.xyxy * inv_det_scale
+                        if det_scale < 1.0
+                        else deteccoes_rastreadas.xyxy
+                    )
+                    tracker_ids = deteccoes_rastreadas.tracker_id
+                    bboxes_anteriores = xyxy
+
+                    # Base dos pés de cada atleta: ponto médio horizontal em X e base inferior Y2
+                    pontos_pes_px = np.column_stack(
+                        [
+                            (xyxy[:, 0] + xyxy[:, 2]) * 0.5,
+                            xyxy[:, 3],
+                        ]
+                    )
+                    pontos_metros = _projetar_lote_para_metros(pontos_pes_px, h_efetiva)
+
+                    for i, tid_raw in enumerate(tracker_ids):
+                        if tid_raw is None:
+                            continue
+                        tid = int(tid_raw)
+                        x_m = float(pontos_metros[i, 0])
+                        y_m = float(pontos_metros[i, 1])
+                        if not (np.isfinite(x_m) and np.isfinite(y_m)):
+                            continue
+
+                        bbox = (
+                            float(xyxy[i, 0]),
+                            float(xyxy[i, 1]),
+                            float(xyxy[i, 2]),
+                            float(xyxy[i, 3]),
+                        )
+                        observacoes_por_atleta.setdefault(tid, []).append(
+                            (timestamp_seg, x_m, y_m, bbox)
+                        )
+                else:
+                    bboxes_anteriores = None
+
+                # Libera referências frame a frame sem acumular imagens em memória
+                if frame_det is not frame:
+                    del frame_det
+                del frame, resultados, deteccoes_rastreadas
+
+                frames_processados += 1
+                if frames_processados % 60 == 0:
+                    gc.collect()
+
+                frame_idx += 1
 
     finally:
         cap.release()
+        gc.collect()
 
     # Consolida séries temporais e velocidades instantâneas suavizadas
     resultado_final: Dict[int, Dict[str, Any]] = {}
@@ -612,7 +660,7 @@ def rastrear_atletas(
         # Descarta ruídos isolados de 1 frame sem trajetória temporal
         if len(obs) < 2:
             continue
-        dados_suavizados = _suavizar_serie_e_velocidades(obs, fps=fps)
+        dados_suavizados = _suavizar_serie_e_velocidades(obs, fps=fps_efetivo)
         resultado_final[tid] = {
             "tracker_id": tid,
             **dados_suavizados,
